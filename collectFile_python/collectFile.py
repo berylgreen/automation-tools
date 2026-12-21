@@ -69,21 +69,6 @@ def extract_numbers_after(filename, start_string):
     return filename
 
 
-def prepare_output_dir(output_dir, incremental_copy=False):
-    if not output_dir.exists():
-        output_dir.mkdir(parents=True, exist_ok=True)
-    elif not incremental_copy:
-        for item in output_dir.iterdir():
-            try:
-                if item.is_file() or item.is_symlink():
-                    item.unlink()
-                elif item.is_dir():
-                    shutil.rmtree(item)
-            except Exception as exc:
-                print(f"清空输出目录文件失败 {item}. 错误原因: {exc}")
-    return output_dir
-
-
 def inspect_zip(path, required_extensions):
     try:
         with zipfile.ZipFile(path) as archive:
@@ -125,7 +110,6 @@ def main():
         if item.strip()
     )
     refresh_interval = config.getint("Tasks", "refresh_interval", fallback=0)
-    incremental_copy = config.getboolean("Tasks", "incremental_copy", fallback=True)
     if not source_dir.is_dir():
         raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
     source_dir = source_dir.resolve()
@@ -138,10 +122,7 @@ def main():
     output_suffix = Path(output_name).name or "output"
     output_dir = Path(args.output_dir).expanduser() if args.output_dir else source_dir.parent / f"{source_dir.name}_{output_suffix}"
     output_dir = output_dir.resolve()
-    is_monitor_mode = refresh_interval > 0
-    effective_incremental = True if is_monitor_mode else incremental_copy
-    if is_monitor_mode and not incremental_copy:
-        print("提示：监控模式下强制启用差量拷贝，配置项 incremental_copy=False 已自动忽略。")
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     while True:
         records = []
@@ -175,7 +156,7 @@ def main():
         copy_count = 0
         skip_count = 0
         removed_count = 0
-        prepare_output_dir(output_dir, effective_incremental)
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         # 同一文件夹下存在多个同一学号文件时，仅保留修改时间最新的一个
         latest_per_folder_sid = {}
@@ -206,26 +187,25 @@ def main():
         for _, student_id, _, new_file_name in selected_by_dest.values():
             keep_names_by_sid[student_id].add(new_file_name.casefold())
 
-        # 差量拷贝时，清理 output 中同一学号的旧文件（保留最新时间戳对应的目标文件）
-        if effective_incremental:
-            for existing in output_dir.iterdir():
-                if not existing.is_file() or existing.suffix.lower() not in extensions:
-                    continue
-                match = id_pattern.search(existing.name)
-                if not match:
-                    continue
-                existing_sid = match.group(0)
-                if existing_sid in keep_names_by_sid and existing.name.casefold() not in keep_names_by_sid[existing_sid]:
-                    try:
-                        existing.unlink()
-                        removed_count += 1
-                    except Exception as exc:
-                        print(f"删除旧输出文件失败: {existing}. 原因: {exc}")
+        # 清理 output 中同一学号的旧文件（保留最新时间戳对应的目标文件）
+        for existing in output_dir.iterdir():
+            if not existing.is_file() or existing.suffix.lower() not in extensions:
+                continue
+            match = id_pattern.search(existing.name)
+            if not match:
+                continue
+            existing_sid = match.group(0)
+            if existing_sid in keep_names_by_sid and existing.name.casefold() not in keep_names_by_sid[existing_sid]:
+                try:
+                    existing.unlink()
+                    removed_count += 1
+                except Exception as exc:
+                    print(f"删除旧输出文件失败: {existing}. 原因: {exc}")
 
         for _, _, source, new_file_name in selected_by_dest.values():
             destination = output_dir / new_file_name
             try:
-                if effective_incremental and destination.exists():
+                if destination.exists():
                     source_stat = source.stat()
                     destination_stat = destination.stat()
                     if source_stat.st_mtime <= destination_stat.st_mtime and source_stat.st_size == destination_stat.st_size:
@@ -244,11 +224,8 @@ def main():
 
         print(f"\n扫描时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
         print(f"名单人数: {len(students)}，已提交: {len(submitted)}，未提交: {len(missing)}，ZIP 数: {len(records)}")
-        if effective_incremental:
-            removed_tip = f"，清理旧文件 {removed_count} 个" if removed_count else ""
-            print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件{removed_tip}。输出目录: {output_dir}")
-        else:
-            print(f"文件处理完成！成功提取并全量拷贝 {copy_count} 个文件。输出目录: {output_dir}")
+        removed_tip = f"，清理旧文件 {removed_count} 个" if removed_count else ""
+        print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件{removed_tip}。输出目录: {output_dir}")
         print(f"检查报告: {report_path}")
         for record in records:
             if record["ZIP检查"] != "合格" or record["名单状态"] != "名单内" or record["重复提交"] == "是":
