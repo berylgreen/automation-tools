@@ -1,12 +1,36 @@
-import configparser
 import argparse
+import configparser
 import csv
+import ctypes
+import os
 import re
 import shutil
+import sys
 import time
 import zipfile
 from collections import defaultdict
 from pathlib import Path
+
+
+ANSI_RED = "\033[91m"
+ANSI_RESET = "\033[0m"
+
+
+def enable_ansi_colors():
+    if os.environ.get("NO_COLOR") is not None or not sys.stdout.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            if kernel32.SetConsoleMode(handle, mode.value | 0x0004):
+                return True
+    except Exception:
+        pass
+    return bool(os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM") or os.environ.get("ANSICON"))
 
 
 def resolve_path(value, base_dir):
@@ -75,9 +99,12 @@ def inspect_zip(path, required_extensions):
             files = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
             extensions = {Path(name.replace("\\", "/")).suffix.lower() for name in files}
             missing = [ext for ext in required_extensions if ext not in extensions]
-            return "合格" if not missing else "缺少 " + "、".join(missing), "; ".join(files)
+            if not missing:
+                return "OK", "合格", "; ".join(files)
+            level = "ERROR" if len(missing) == len(required_extensions) else "WARN"
+            return level, "缺少 " + "、".join(missing), "; ".join(files)
     except (OSError, zipfile.BadZipFile, EOFError, RuntimeError) as exc:
-        return f"无法读取 ZIP: {exc}", ""
+        return "ERROR", f"无法读取 ZIP: {exc}", ""
 
 
 def main():
@@ -109,6 +136,7 @@ def main():
         for item in config.get("ZipRules", "required_extensions", fallback=".max/.fbx").split("/")
         if item.strip()
     )
+    use_color = enable_ansi_colors()
     refresh_interval = config.getint("Tasks", "refresh_interval", fallback=0)
     if not source_dir.is_dir():
         raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
@@ -126,17 +154,24 @@ def main():
 
     while True:
         records = []
+        zip_levels = {}
         submissions = defaultdict(list)
         latest_record_by_sid = {}
         latest_record_by_folder_sid = {}
         subfolder_roster_sids = defaultdict(set)
-        zip_files = sorted(path for path in source_dir.rglob("*") if path.is_file() and path.suffix.lower() == ".zip")
-        for source in dict.fromkeys(zip_files):
-            if output_dir == source or output_dir in source.parents:
+        zip_files = []
+        other_files = []
+        for path in sorted(source_dir.rglob("*")):
+            if not path.is_file() or output_dir == path or output_dir in path.parents:
                 continue
+            if path.suffix.lower() == ".zip":
+                zip_files.append(path)
+            else:
+                other_files.append(path)
+        for source in dict.fromkeys(zip_files):
             match = id_pattern.search(source.name)
             student_id = match.group(0) if match else ""
-            status, members = inspect_zip(source, required)
+            zip_level, status, members = inspect_zip(source, required)
             try:
                 mtime_ns = source.stat().st_mtime_ns
             except OSError:
@@ -159,6 +194,7 @@ def main():
                 "包内文件": members,
             }
             records.append(record)
+            zip_levels[id(record)] = zip_level
             if student_id:
                 sort_key = (mtime_ns, source.name)
                 prev = latest_record_by_sid.get(student_id)
@@ -182,6 +218,7 @@ def main():
             is_multi_student = sid in students and folder in multi_student_folders
             if is_multi_student:
                 record["单机多人"] = f"是（{'、'.join(multi_student_folders[folder])}）"
+            zip_level = zip_levels[id(record)]
             if sid:
                 is_latest = record is latest_record_by_sid[sid][1]
                 is_folder_latest = record is latest_record_by_folder_sid[(folder, sid)][1]
@@ -190,15 +227,15 @@ def main():
                     record["异常判定"] = "ERROR"
                 elif not is_latest:
                     record["异常判定"] = "历史提交(已覆盖)"
-                elif record["ZIP检查"] != "合格":
+                elif zip_level == "ERROR":
                     record["异常判定"] = "ERROR"
-                elif record["名单状态"] != "名单内":
+                elif zip_level == "WARN" or record["名单状态"] != "名单内":
                     record["异常判定"] = "WARN"
                 else:
                     record["异常判定"] = "正常"
             else:
                 record["是否最新"] = "-"
-                record["异常判定"] = "ERROR" if record["ZIP检查"] != "合格" else "WARN"
+                record["异常判定"] = "ERROR" if zip_level == "ERROR" else "WARN"
 
         normal_subfolders = {
             Path(record["路径"]).parent
@@ -293,12 +330,44 @@ def main():
         for level, group in (("ERROR", error_records), ("WARN", warn_records)):
             for record in group:
                 folder = Path(record["路径"]).parent
-                multi_tip = f" | 单机多人提交({folder.name}: {'、'.join(multi_student_folders[folder])})" if record["单机多人"] != "否" else ""
-                print(f"[{level}] {record['学号'] or '无学号'} {record['压缩包']} | {record['ZIP检查']} | {record['名单状态']}{multi_tip}")
+                reasons = []
+                if record["ZIP检查"] != "合格":
+                    reasons.append(record["ZIP检查"])
+                if record["名单状态"] != "名单内":
+                    reasons.append(record["名单状态"])
+                if record["单机多人"] != "否":
+                    reasons.append(f"单机多人提交({folder.name}: {'、'.join(multi_student_folders[folder])})")
+                line = f"[{level}] {record['压缩包']} | {' | '.join(reasons)}"
+                if level == "ERROR" and use_color:
+                    print(f"{ANSI_RED}{line}{ANSI_RESET}")
+                else:
+                    print(line)
         if missing:
-            print("未提交:")
+            missing_set = set(missing)
+            suspect_by_sid = defaultdict(list)
+            for other in other_files:
+                rel_str = str(other.relative_to(source_dir))
+                match = id_pattern.search(rel_str)
+                if match:
+                    matched_sid = match.group(0)
+                    if matched_sid in missing_set:
+                        suspect_by_sid[matched_sid].append(other.name)
+                    continue
+                for sid in missing:
+                    name = students[sid]
+                    if len(name) >= 2 and name in rel_str:
+                        suspect_by_sid[sid].append(other.name)
+
+            print(f"{ANSI_RED}未提交:{ANSI_RESET}" if use_color else "未提交:")
             for sid in missing:
-                print(f"  {sid} {students[sid]}")
+                missing_line = f"  {sid} {students[sid]}"
+                suspects = list(dict.fromkeys(suspect_by_sid.get(sid, ())))
+                if suspects:
+                    preview = "、".join(suspects[:3])
+                    if len(suspects) > 3:
+                        preview += f" 等 {len(suspects)} 个非zip文件"
+                    missing_line += f" | 疑似错格式: {preview}"
+                print(f"{ANSI_RED}{missing_line}{ANSI_RESET}" if use_color else missing_line)
         if refresh_interval <= 0 or not missing:
             break
         print(f"\n{refresh_interval} 秒后刷新，按 Ctrl+C 退出。")
