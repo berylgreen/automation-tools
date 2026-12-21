@@ -128,6 +128,8 @@ def main():
         records = []
         submissions = defaultdict(list)
         latest_record_by_sid = {}
+        latest_record_by_folder_sid = {}
+        subfolder_roster_sids = defaultdict(set)
         zip_files = sorted(path for path in source_dir.rglob("*") if path.is_file() and path.suffix.lower() == ".zip")
         for source in dict.fromkeys(zip_files):
             if output_dir == source or output_dir in source.parents:
@@ -141,6 +143,8 @@ def main():
                 mtime_ns = -1
             if student_id:
                 submissions[student_id].append(source)
+                if student_id in students and source.parent != source_dir:
+                    subfolder_roster_sids[source.parent].add(student_id)
             record = {
                 "学号": student_id,
                 "姓名": students.get(student_id, "") if student_id else "",
@@ -150,6 +154,7 @@ def main():
                 "名单状态": "名单内" if student_id in students else ("未识别学号" if not student_id else "名单外"),
                 "重复提交": "待汇总",
                 "是否最新": "是",
+                "单机多人": "否",
                 "异常判定": "正常",
                 "包内文件": members,
             }
@@ -159,22 +164,50 @@ def main():
                 prev = latest_record_by_sid.get(student_id)
                 if prev is None or sort_key > prev[0]:
                     latest_record_by_sid[student_id] = (sort_key, record)
+                folder_sid_key = (source.parent, student_id)
+                prev_folder = latest_record_by_folder_sid.get(folder_sid_key)
+                if prev_folder is None or sort_key > prev_folder[0]:
+                    latest_record_by_folder_sid[folder_sid_key] = (sort_key, record)
+
+        multi_student_folders = {
+            folder: sorted(sids)
+            for folder, sids in subfolder_roster_sids.items()
+            if len(sids) > 1
+        }
 
         for record in records:
             sid = record["学号"]
+            folder = Path(record["路径"]).parent
             record["重复提交"] = "是" if sid and len(submissions[sid]) > 1 else "否"
+            is_multi_student = sid in students and folder in multi_student_folders
+            if is_multi_student:
+                record["单机多人"] = f"是（{'、'.join(multi_student_folders[folder])}）"
             if sid:
                 is_latest = record is latest_record_by_sid[sid][1]
+                is_folder_latest = record is latest_record_by_folder_sid[(folder, sid)][1]
                 record["是否最新"] = "是" if is_latest else "否"
-                if not is_latest:
+                if is_multi_student and is_folder_latest:
+                    record["异常判定"] = "ERROR"
+                elif not is_latest:
                     record["异常判定"] = "历史提交(已覆盖)"
-                elif record["ZIP检查"] != "合格" or record["名单状态"] != "名单内":
-                    record["异常判定"] = "异常"
+                elif record["ZIP检查"] != "合格":
+                    record["异常判定"] = "ERROR"
+                elif record["名单状态"] != "名单内":
+                    record["异常判定"] = "WARN"
                 else:
                     record["异常判定"] = "正常"
             else:
                 record["是否最新"] = "-"
-                record["异常判定"] = "异常"
+                record["异常判定"] = "ERROR" if record["ZIP检查"] != "合格" else "WARN"
+
+        normal_subfolders = {
+            Path(record["路径"]).parent
+            for record in records
+            if record["学号"] and record["异常判定"] == "正常" and Path(record["路径"]).parent != source_dir
+        }
+        for record in records:
+            if not record["学号"] and Path(record["路径"]).parent in normal_subfolders:
+                record["异常判定"] = "同目录有正常提交(已消除)"
         submitted = set(submissions) & set(students)
         missing = sorted(set(students) - submitted)
 
@@ -245,19 +278,23 @@ def main():
         with report_path.open("w", newline="", encoding="utf-8-sig") as handle:
             writer = csv.DictWriter(
                 handle,
-                fieldnames=["学号", "姓名", "压缩包", "路径", "ZIP检查", "名单状态", "重复提交", "是否最新", "异常判定", "包内文件"],
+                fieldnames=["学号", "姓名", "压缩包", "路径", "ZIP检查", "名单状态", "重复提交", "是否最新", "单机多人", "异常判定", "包内文件"],
             )
             writer.writeheader()
             writer.writerows(records)
 
+        error_records = [record for record in records if record["异常判定"] == "ERROR"]
+        warn_records = [record for record in records if record["异常判定"] == "WARN"]
         print(f"\n扫描时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"名单人数: {len(students)}，已提交: {len(submitted)}，未提交: {len(missing)}，ZIP 数: {len(records)}")
+        print(f"名单人数: {len(students)}，已提交: {len(submitted)}，未提交: {len(missing)}，ZIP 数: {len(records)}，ERROR: {len(error_records)}，WARN: {len(warn_records)}")
         removed_tip = f"，清理旧文件 {removed_count} 个" if removed_count else ""
         print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件{removed_tip}。输出目录: {output_dir}")
         print(f"检查报告: {report_path}")
-        for record in records:
-            if record["异常判定"] == "异常":
-                print(f"[异常] {record['学号'] or '无学号'} {record['压缩包']} | {record['ZIP检查']} | {record['名单状态']} | 重复提交={record['重复提交']}")
+        for level, group in (("ERROR", error_records), ("WARN", warn_records)):
+            for record in group:
+                folder = Path(record["路径"]).parent
+                multi_tip = f" | 单机多人提交({folder.name}: {'、'.join(multi_student_folders[folder])})" if record["单机多人"] != "否" else ""
+                print(f"[{level}] {record['学号'] or '无学号'} {record['压缩包']} | {record['ZIP检查']} | {record['名单状态']}{multi_tip}")
         if missing:
             print("未提交:")
             for sid in missing:
