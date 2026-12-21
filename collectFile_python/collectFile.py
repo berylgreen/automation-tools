@@ -120,24 +120,24 @@ def main():
 
     config = configparser.ConfigParser()
     config.read(config_path, encoding="utf-8-sig")
-    source_dir = Path(args.source).expanduser() if args.source else resolve_path(config.get("Directory", "source_dir"), base_dir)
-    roster_path = Path(args.roster).expanduser() if args.roster else resolve_path(config.get("Directory", "student_id_list_file"), base_dir)
-    output_name = config.get("Directory", "output_dir_name", fallback="output")
-    prefix = config.get("FileRules", "student_id_prefix", fallback="")
+    source_dir = Path(args.source).expanduser() if args.source else resolve_path(config.get("Task", "source_dir"), base_dir)
+    roster_path = Path(args.roster).expanduser() if args.roster else resolve_path(config.get("Task", "student_id_list_file"), base_dir)
+    output_name = config.get("Task", "output_dir_name", fallback="output")
+    refresh_interval = config.getint("Task", "refresh_interval", fallback=0)
+    prefix = config.get("Rules", "student_id_prefix", fallback="")
     extensions = tuple(
         item.strip().lower()
-        for item in config.get("FileRules", "target_extensions", fallback=".zip").split("/")
+        for item in config.get("Rules", "target_extensions", fallback=".zip").split("/")
         if item.strip()
     )
     if ".zip" not in extensions:
         raise ValueError("现场考察收件模式要求 target_extensions 包含 .zip")
     required = tuple(
         item.strip().lower()
-        for item in config.get("ZipRules", "required_extensions", fallback=".max/.fbx").split("/")
+        for item in config.get("Rules", "required_extensions", fallback=".max/.fbx").split("/")
         if item.strip()
     )
     use_color = enable_ansi_colors()
-    refresh_interval = config.getint("Tasks", "refresh_interval", fallback=0)
     if not source_dir.is_dir():
         raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
     source_dir = source_dir.resolve()
