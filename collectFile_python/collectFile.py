@@ -127,6 +127,7 @@ def main():
     while True:
         records = []
         submissions = defaultdict(list)
+        latest_record_by_sid = {}
         zip_files = sorted(path for path in source_dir.rglob("*") if path.is_file() and path.suffix.lower() == ".zip")
         for source in dict.fromkeys(zip_files):
             if output_dir == source or output_dir in source.parents:
@@ -134,22 +135,46 @@ def main():
             match = id_pattern.search(source.name)
             student_id = match.group(0) if match else ""
             status, members = inspect_zip(source, required)
+            try:
+                mtime_ns = source.stat().st_mtime_ns
+            except OSError:
+                mtime_ns = -1
             if student_id:
                 submissions[student_id].append(source)
-            records.append({
+            record = {
                 "学号": student_id,
                 "姓名": students.get(student_id, "") if student_id else "",
                 "压缩包": source.name,
                 "路径": str(source),
                 "ZIP检查": status,
                 "名单状态": "名单内" if student_id in students else ("未识别学号" if not student_id else "名单外"),
-                "重复提交": "是" if student_id and len(submissions[student_id]) > 1 else "待汇总",
+                "重复提交": "待汇总",
+                "是否最新": "是",
+                "异常判定": "正常",
                 "包内文件": members,
-            })
+            }
+            records.append(record)
+            if student_id:
+                sort_key = (mtime_ns, source.name)
+                prev = latest_record_by_sid.get(student_id)
+                if prev is None or sort_key > prev[0]:
+                    latest_record_by_sid[student_id] = (sort_key, record)
 
         for record in records:
             sid = record["学号"]
             record["重复提交"] = "是" if sid and len(submissions[sid]) > 1 else "否"
+            if sid:
+                is_latest = record is latest_record_by_sid[sid][1]
+                record["是否最新"] = "是" if is_latest else "否"
+                if not is_latest:
+                    record["异常判定"] = "历史提交(已覆盖)"
+                elif record["ZIP检查"] != "合格" or record["名单状态"] != "名单内":
+                    record["异常判定"] = "异常"
+                else:
+                    record["异常判定"] = "正常"
+            else:
+                record["是否最新"] = "-"
+                record["异常判定"] = "异常"
         submitted = set(submissions) & set(students)
         missing = sorted(set(students) - submitted)
 
@@ -218,7 +243,10 @@ def main():
 
         report_path = output_dir / "提交检查报告.csv"
         with report_path.open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["学号", "姓名", "压缩包", "路径", "ZIP检查", "名单状态", "重复提交", "包内文件"])
+            writer = csv.DictWriter(
+                handle,
+                fieldnames=["学号", "姓名", "压缩包", "路径", "ZIP检查", "名单状态", "重复提交", "是否最新", "异常判定", "包内文件"],
+            )
             writer.writeheader()
             writer.writerows(records)
 
@@ -228,7 +256,7 @@ def main():
         print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件{removed_tip}。输出目录: {output_dir}")
         print(f"检查报告: {report_path}")
         for record in records:
-            if record["ZIP检查"] != "合格" or record["名单状态"] != "名单内" or record["重复提交"] == "是":
+            if record["异常判定"] == "异常":
                 print(f"[异常] {record['学号'] or '无学号'} {record['压缩包']} | {record['ZIP检查']} | {record['名单状态']} | 重复提交={record['重复提交']}")
         if missing:
             print("未提交:")
