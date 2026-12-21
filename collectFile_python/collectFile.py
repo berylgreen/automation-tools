@@ -107,8 +107,21 @@ def inspect_zip(path, required_extensions):
         return "ERROR", f"无法读取 ZIP: {exc}", ""
 
 
+def normalize_extensions(raw_value):
+    result = []
+    for item in raw_value.split("/"):
+        ext = item.strip().lower()
+        if not ext:
+            continue
+        if not ext.startswith("."):
+            ext = "." + ext
+        if ext not in result:
+            result.append(ext)
+    return tuple(result)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="收集现场考察 ZIP 并检查包内文件")
+    parser = argparse.ArgumentParser(description="收集学生提交文件（支持任意扩展名，ZIP 自动检查包内文件）")
     parser.add_argument("--source", help="临时覆盖配置中的收件目录")
     parser.add_argument("--roster", help="临时覆盖配置中的学号名单")
     parser.add_argument("--output-dir", help="临时覆盖输出目录")
@@ -125,18 +138,10 @@ def main():
     output_name = config.get("Task", "output_dir_name", fallback="output")
     refresh_interval = config.getint("Task", "refresh_interval", fallback=0)
     prefix = config.get("Rules", "student_id_prefix", fallback="")
-    extensions = tuple(
-        item.strip().lower()
-        for item in config.get("Rules", "target_extensions", fallback=".zip").split("/")
-        if item.strip()
-    )
-    if ".zip" not in extensions:
-        raise ValueError("现场考察收件模式要求 target_extensions 包含 .zip")
-    required = tuple(
-        item.strip().lower()
-        for item in config.get("Rules", "required_extensions", fallback=".max/.fbx").split("/")
-        if item.strip()
-    )
+    extensions = normalize_extensions(config.get("Rules", "target_extensions", fallback=".zip"))
+    if not extensions:
+        raise ValueError("config.ini 中的 [Rules] target_extensions 不能为空")
+    required = normalize_extensions(config.get("Rules", "required_extensions", fallback=".max/.fbx"))
     use_color = enable_ansi_colors()
     if not source_dir.is_dir():
         raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
@@ -159,19 +164,24 @@ def main():
         latest_record_by_sid = {}
         latest_record_by_folder_sid = {}
         subfolder_roster_sids = defaultdict(set)
-        zip_files = []
+        target_files = []
         other_files = []
         for path in sorted(source_dir.rglob("*")):
             if not path.is_file() or output_dir == path or output_dir in path.parents:
                 continue
-            if path.suffix.lower() == ".zip":
-                zip_files.append(path)
+            if path.name.startswith("~$"):
+                continue
+            if path.suffix.lower() in extensions:
+                target_files.append(path)
             else:
                 other_files.append(path)
-        for source in dict.fromkeys(zip_files):
+        for source in dict.fromkeys(target_files):
             match = id_pattern.search(source.name)
             student_id = match.group(0) if match else ""
-            zip_level, status, members = inspect_zip(source, required)
+            if source.suffix.lower() == ".zip":
+                zip_level, status, members = inspect_zip(source, required)
+            else:
+                zip_level, status, members = "OK", "无需检查", ""
             try:
                 mtime_ns = source.stat().st_mtime_ns
             except OSError:
@@ -183,7 +193,7 @@ def main():
             record = {
                 "学号": student_id,
                 "姓名": students.get(student_id, "") if student_id else "",
-                "压缩包": source.name,
+                "文件名": source.name,
                 "路径": str(source),
                 "ZIP检查": status,
                 "名单状态": "名单内" if student_id in students else ("未识别学号" if not student_id else "名单外"),
@@ -315,7 +325,7 @@ def main():
         with report_path.open("w", newline="", encoding="utf-8-sig") as handle:
             writer = csv.DictWriter(
                 handle,
-                fieldnames=["学号", "姓名", "压缩包", "路径", "ZIP检查", "名单状态", "重复提交", "是否最新", "单机多人", "异常判定", "包内文件"],
+                fieldnames=["学号", "姓名", "文件名", "路径", "ZIP检查", "名单状态", "重复提交", "是否最新", "单机多人", "异常判定", "包内文件"],
             )
             writer.writeheader()
             writer.writerows(records)
@@ -323,7 +333,7 @@ def main():
         error_records = [record for record in records if record["异常判定"] == "ERROR"]
         warn_records = [record for record in records if record["异常判定"] == "WARN"]
         print(f"\n扫描时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"名单人数: {len(students)}，已提交: {len(submitted)}，未提交: {len(missing)}，ZIP 数: {len(records)}，ERROR: {len(error_records)}，WARN: {len(warn_records)}")
+        print(f"名单人数: {len(students)}，已提交: {len(submitted)}，未提交: {len(missing)}，目标文件数: {len(records)}，ERROR: {len(error_records)}，WARN: {len(warn_records)}")
         removed_tip = f"，清理旧文件 {removed_count} 个" if removed_count else ""
         print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件{removed_tip}。输出目录: {output_dir}")
         print(f"检查报告: {report_path}")
@@ -331,13 +341,13 @@ def main():
             for record in group:
                 folder = Path(record["路径"]).parent
                 reasons = []
-                if record["ZIP检查"] != "合格":
+                if record["ZIP检查"] not in ("合格", "无需检查"):
                     reasons.append(record["ZIP检查"])
                 if record["名单状态"] != "名单内":
                     reasons.append(record["名单状态"])
                 if record["单机多人"] != "否":
                     reasons.append(f"单机多人提交({folder.name}: {'、'.join(multi_student_folders[folder])})")
-                line = f"[{level}] {record['压缩包']} | {' | '.join(reasons)}"
+                line = f"[{level}] {record['文件名']} | {' | '.join(reasons)}"
                 if level == "ERROR" and use_color:
                     print(f"{ANSI_RED}{line}{ANSI_RESET}")
                 else:
@@ -365,7 +375,7 @@ def main():
                 if suspects:
                     preview = "、".join(suspects[:3])
                     if len(suspects) > 3:
-                        preview += f" 等 {len(suspects)} 个非zip文件"
+                        preview += f" 等 {len(suspects)} 个非目标格式文件"
                     missing_line += f" | 疑似错格式: {preview}"
                 print(f"{ANSI_RED}{missing_line}{ANSI_RESET}" if use_color else missing_line)
         if refresh_interval <= 0 or not missing:
