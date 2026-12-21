@@ -1,358 +1,273 @@
 import configparser
+import argparse
+import csv
 import re
 import shutil
+import time
+import zipfile
 from collections import defaultdict
 from pathlib import Path
-import time
-import os
 
-def read_text_file(file_path):
-    """
-    读取并返回文本文件内容，尝试使用 utf-8 和 gbk 编码。
-    """
-    path = Path(file_path)
-    if not path.exists():
-        print(f"配置文件中指定的文本文件不存在: {file_path}")
-        return ""
-    try:
-        return path.read_text(encoding='utf-8')
-    except UnicodeDecodeError:
+
+def resolve_path(value, base_dir):
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else base_dir / path
+
+
+def read_text(path):
+    for encoding in ("utf-8-sig", "gbk"):
         try:
-            return path.read_text(encoding='gbk')
-        except Exception as e:
-            print(f"读取名单文件失败: {e}")
-            return ""
+            return path.read_text(encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"名单文件编码无法识别，请另存为 UTF-8 或 GBK: {path}")
+
+
+def load_roster(path, prefix):
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到学号名单文件: {path}")
+    pattern = re.compile(rf"(?<!\d){re.escape(prefix)}\d+(?!\d)")
+    students = {}
+    for line_number, line in enumerate(read_text(path).splitlines(), 1):
+        match = pattern.search(line)
+        if not match:
+            continue
+        student_id = match.group(0)
+        name = line.replace(student_id, "", 1).strip(" \t,，;；")
+        if student_id in students:
+            raise ValueError(f"名单中学号重复: {student_id}（第 {line_number} 行）")
+        students[student_id] = name
+    if not students:
+        raise ValueError(f"名单中没有找到以 {prefix} 开头的学号: {path}")
+    return students
+
+
+def load_optional_names(roster_path, students, prefix):
+    companion = roster_path.with_name(roster_path.stem.replace("_学号", "") + roster_path.suffix)
+    if companion == roster_path or not companion.is_file():
+        return
+    pattern = re.compile(rf"(?<!\d){re.escape(prefix)}\d+(?!\d)")
+    try:
+        lines = read_text(companion).splitlines()
+    except (OSError, ValueError):
+        return
+    for line in lines:
+        match = pattern.search(line)
+        if match and match.group(0) in students:
+            remainder = line[match.end():].strip(" \t,，;；")
+            name = remainder.split("\t", 1)[0].strip()
+            if name:
+                students[match.group(0)] = name
+
 
 def extract_numbers_after(filename, start_string):
-    """
-    从文件名中提取以指定起始字符串开头后面的字符串。
-    """
+    if not start_string:
+        return filename
     index_start = filename.find(start_string)
     if index_start != -1:
         return start_string + filename[index_start + len(start_string):]
     return filename
 
-def extract_numbers(filename, pattern):
-    """
-    使用预编译的正则表达式提取文件名中的学号。
-    如果没找到返回 None。
-    """
-    match = pattern.search(filename)
-    if match:
-        return match.group()
-    return None
 
-def create_folder(base_path, output_key, incremental_copy=False):
-    """
-    在与 base_path 同级的目录下创建输出文件夹。
-    如果文件夹已存在，则清空其中的文件。
-    """
-    base = Path(base_path)
-    output_folder_name = f"{Path(output_key).name}_{base.name}"
-    # 确保在源文件夹的同级目录创建，不污染源文件夹内部
-    output_path = base.parent / output_folder_name
-    
-    if not output_path.exists():
-        output_path.mkdir(parents=True)
+def prepare_output_dir(output_dir, incremental_copy=False):
+    if not output_dir.exists():
+        output_dir.mkdir(parents=True, exist_ok=True)
     elif not incremental_copy:
-        # 清空已有输出文件夹的内容
-        for item in output_path.iterdir():
+        for item in output_dir.iterdir():
             try:
                 if item.is_file() or item.is_symlink():
                     item.unlink()
                 elif item.is_dir():
                     shutil.rmtree(item)
-            except Exception as e:
-                print(f"清空输出目录文件失败 {item}. 错误原因: {e}")
-    return output_path
+            except Exception as exc:
+                print(f"清空输出目录文件失败 {item}. 错误原因: {exc}")
+    return output_dir
+
+
+def inspect_zip(path, required_extensions):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            files = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+            extensions = {Path(name.replace("\\", "/")).suffix.lower() for name in files}
+            missing = [ext for ext in required_extensions if ext not in extensions]
+            return "合格" if not missing else "缺少 " + "、".join(missing), "; ".join(files)
+    except (OSError, zipfile.BadZipFile, EOFError, RuntimeError) as exc:
+        return f"无法读取 ZIP: {exc}", ""
+
 
 def main():
+    parser = argparse.ArgumentParser(description="收集现场考察 ZIP 并检查包内文件")
+    parser.add_argument("--source", help="临时覆盖配置中的收件目录")
+    parser.add_argument("--roster", help="临时覆盖配置中的学号名单")
+    parser.add_argument("--output-dir", help="临时覆盖输出目录")
+    args = parser.parse_args()
+    base_dir = Path(__file__).resolve().parent
+    config_path = base_dir / "config.ini"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"找不到配置文件: {config_path}")
+
     config = configparser.ConfigParser()
-    config_path = Path('config.ini')
-    if not config_path.exists():
-        print("未找到 config.ini 文件，请确保在脚本同级目录存在该文件。")
-        return
+    config.read(config_path, encoding="utf-8-sig")
+    source_dir = Path(args.source).expanduser() if args.source else resolve_path(config.get("Directory", "source_dir"), base_dir)
+    roster_path = Path(args.roster).expanduser() if args.roster else resolve_path(config.get("Directory", "student_id_list_file"), base_dir)
+    output_name = config.get("Directory", "output_dir_name", fallback="output")
+    prefix = config.get("FileRules", "student_id_prefix", fallback="")
+    extensions = tuple(
+        item.strip().lower()
+        for item in config.get("FileRules", "target_extensions", fallback=".zip").split("/")
+        if item.strip()
+    )
+    if ".zip" not in extensions:
+        raise ValueError("现场考察收件模式要求 target_extensions 包含 .zip")
+    required = tuple(
+        item.strip().lower()
+        for item in config.get("ZipRules", "required_extensions", fallback=".max/.fbx").split("/")
+        if item.strip()
+    )
+    refresh_interval = config.getint("Tasks", "refresh_interval", fallback=0)
+    incremental_copy = config.getboolean("Tasks", "incremental_copy", fallback=True)
+    if not source_dir.is_dir():
+        raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
+    source_dir = source_dir.resolve()
+    students = load_roster(roster_path, prefix)
+    load_optional_names(roster_path, students, prefix)
+    id_lengths = {len(student_id) - len(prefix) for student_id in students}
+    if len(id_lengths) != 1:
+        raise ValueError("名单中的学号长度不一致，无法安全识别提交文件名")
+    id_pattern = re.compile(rf"(?<!\d){re.escape(prefix)}\d{{{id_lengths.pop()}}}(?!\d)")
+    output_suffix = Path(output_name).name or "output"
+    output_dir = Path(args.output_dir).expanduser() if args.output_dir else source_dir.parent / f"{source_dir.name}_{output_suffix}"
+    output_dir = output_dir.resolve()
+    is_monitor_mode = refresh_interval > 0
+    effective_incremental = True if is_monitor_mode else incremental_copy
+    if is_monitor_mode and not incremental_copy:
+        print("提示：监控模式下强制启用差量拷贝，配置项 incremental_copy=False 已自动忽略。")
 
-    config.read(config_path, encoding='utf-8')
-    
-    # ---------------- 1. 读取配置 ----------------
-    source_dir_str = config['Directory'].get('source_dir', '')
-    student_id_list_file = config['Directory'].get('student_id_list_file', '')
-    output_dir_name = config['Directory'].get('output_dir_name', 'output')
-    pdf_dir_name = config['Directory'].get('pdf_dir_name', 'pdf')
-    
-    target_extensions_str = config['FileRules'].get('target_extensions', '')
-    student_id_prefix = config['FileRules'].get('student_id_prefix', '')
-    
-    check_mixed_ids = config.getboolean('Tasks', 'check_mixed_ids', fallback=True)
-    check_duplicate_ids = config.getboolean('Tasks', 'check_duplicate_ids', fallback=True)
-    delete_unmatched_files = config.getboolean('Tasks', 'delete_unmatched_files', fallback=False)
-    enable_pdf_conversion = config.getboolean('Tasks', 'enable_pdf_conversion', fallback=False)
-
-    refresh_interval = config.getint('Tasks', 'refresh_interval', fallback=0)
-    incremental_copy = config.getboolean('Tasks', 'incremental_copy', fallback=False)
-    source_dir = Path(source_dir_str)
-    
-    if not source_dir.exists() or not source_dir.is_dir():
-        print(f"配置的待处理文件夹路径不存在或不是一个文件夹: {source_dir}")
-        return
-        
-    # 安全解析需要收集的扩展名，例如从 ".docx/.pdf" 转换为 (".docx", ".pdf")
-    # 并且统一转换为小写，便于后续无视大小写的比较
-    target_extensions = tuple(ext.strip().lower() for ext in target_extensions_str.split('/') if ext.strip())
-    
-    # 预编译提取学号的正则表达式，提升性能
-    pattern = re.compile(f"{re.escape(student_id_prefix)}\\d+")
-    
-    # 处理名单文件路径：如果当前目录下找不到，则尝试在 source_dir 目录下寻找
-    list_file_path = Path(student_id_list_file)
-    if not list_file_path.exists():
-        # 优先尝试把整个相对路径拼接到 source_dir 后
-        fallback_path = source_dir / list_file_path
-        if fallback_path.exists():
-            student_id_list_file = str(fallback_path)
-        else:
-            # 如果还找不到，尝试仅将文件名拼接到 source_dir 下
-            fallback_path_name = source_dir / list_file_path.name
-            if fallback_path_name.exists():
-                student_id_list_file = str(fallback_path_name)
-
-    # 读取预期的学生名单
-    text_data = read_text_file(student_id_list_file)
-    expected_students = {}
-    for line in text_data.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        numbers = re.findall(r'\d+', line)
-        if numbers:
-            # 假定行内最长的数字串为学号
-            student_id = max(numbers, key=len)
-            
-            # 提取姓名（排除数字及数字加点等序号）
-            parts = line.split()
-            name_parts = []
-            for p in parts:
-                if not re.match(r'^\d+\.?$', p) and student_id not in p:
-                    name_parts.append(p)
-            student_name = " ".join(name_parts)
-            
-            expected_students[student_id] = student_name
-            
-    expected_student_ids = set(expected_students.keys())
-    
     while True:
-        if refresh_interval > 0:
-            os.system('cls' if os.name == 'nt' else 'clear')
-            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 正在监控提交情况 (每 {refresh_interval} 秒刷新)...")
-            print("按 Ctrl+C 退出监控模式。\n")
-
-        print("\n[1/4] 开始扫描文件目录...")
-    
-        # ---------------- 2. 单次全量扫描（Single-pass Scan） ----------------
-        # 根据所在的立即父级目录进行分组：{目录对象: [文件1, 文件2, ...]}
-        subfolder_files = defaultdict(list)
-        # 不匹配的冗余文件列表
-        unconfigured_files = []
-    
-        # 获取输出文件夹名称，避免如果它不小心建在了源文件夹内部而被误删或递归读取
-        output_folder_name_to_avoid = f"{Path(output_dir_name).name}_{source_dir.name}"
-    
-        for item in source_dir.rglob('*'):
-            if item.is_file():
-                # 过滤掉输出文件夹，防止嵌套导致的死循环和污染
-                if output_folder_name_to_avoid in item.parts:
-                    continue
-                
-                # 判断扩展名
-                if target_extensions and not item.name.lower().endswith(target_extensions):
-                    unconfigured_files.append(item)
-                else:
-                    subfolder_files[item.parent].append(item)
-                
-        # ---------------- 3. 删除无关文件 ----------------
-        if target_extensions and delete_unmatched_files:
-            print(f"\n[2/4] 执行删除未配置类型的文件 (总计 {len(unconfigured_files)} 个)...")
-            for item in unconfigured_files:
-                try:
-                    item.unlink()
-                    print(f"  [-] 已删除非配置类型文件: {item}")
-                except Exception as e:
-                    print(f"  [x] 删除文件失败: {item}, 错误原因: {e}")
-        else:
-            print(f"\n[2/4] 跳过删除未配置类型的文件（配置未启用，发现了 {len(unconfigured_files)} 个无关文件）。")
-
-        # ---------------- 4. 逻辑校验与报告 ----------------
-        print("\n[3/4] 运行数据与名单校验...")
-        different_student_files = []  # 同目录混杂了不同学号
-        same_student_files = []       # 同目录出现了同名学号
-        multiple_files_in_folder = [] # 同目录有多个目标文件
-    
-        found_student_ids = set()
-    
-        for subfolder, files in subfolder_files.items():
-            if len(files) > 1:
-                multiple_files_in_folder.extend(files)
-            
-            student_files_dict = defaultdict(list)
-            for file in files:
-                student_id = extract_numbers(file.name, pattern)
-                if student_id:
-                    student_files_dict[student_id].append(file)
-                    found_student_ids.add(student_id)
-                
-            # 检查混合学号（同一文件夹存在不同学号的文件）
-            if len(student_files_dict.keys()) > 1:
-                for file_list in student_files_dict.values():
-                    different_student_files.extend(file_list)
-                
-            # 检查重复学号（同一文件夹下同一个学号有多个文件）
-            for file_list in student_files_dict.values():
-                if len(file_list) > 1:
-                    same_student_files.extend(file_list)
-                
-        missing_numbers = expected_student_ids - found_student_ids
-        no_record_numbers = found_student_ids - expected_student_ids
-    
-        wrong_type_students = defaultdict(list)
-        for file in unconfigured_files:
-            student_id = extract_numbers(file.name, pattern)
+        records = []
+        submissions = defaultdict(list)
+        zip_files = sorted(path for path in source_dir.rglob("*") if path.is_file() and path.suffix.lower() == ".zip")
+        for source in dict.fromkeys(zip_files):
+            if output_dir == source or output_dir in source.parents:
+                continue
+            match = id_pattern.search(source.name)
+            student_id = match.group(0) if match else ""
+            status, members = inspect_zip(source, required)
             if student_id:
-                wrong_type_students[student_id].append(file)
-    
-        print("\n========== 扫描报告 ==========")
-        print(f"预期学号总数: {len(expected_student_ids)}")
-        print(f"成功提取学号: {len(found_student_ids)}")
-        print(f"未收到文件数: {len(missing_numbers)}")
-        print(f"提交错误文件人数: {len(wrong_type_students)}")
-    
-        if wrong_type_students:
-            print(f"\n以下学生提交了未配置文件类型（错误扩展名）的文件：")
-            wrong_list = []
-            for sid in sorted(list(wrong_type_students.keys())):
-                pure_sid = sid.replace(student_id_prefix, "") if student_id_prefix else sid
-                name = expected_students.get(pure_sid, expected_students.get(sid, ""))
-                file_names = ", ".join([f.name for f in wrong_type_students[sid]])
-                if name:
-                    wrong_list.append(f"  - {sid} ({name}) -> {file_names}")
-                else:
-                    wrong_list.append(f"  - {sid} -> {file_names}")
-            print("\n".join(wrong_list))
-    
-        if missing_numbers:
-            print(f"\n未收到以下学号文件（共{len(missing_numbers)}个）：")
-            missing_list = []
-            for sid in sorted(list(missing_numbers)):
-                pure_sid = sid.replace(student_id_prefix, "") if student_id_prefix else sid
-                name = expected_students.get(pure_sid, expected_students.get(sid, ""))
-                if name:
-                    missing_list.append(f"{sid} ({name})")
-                else:
-                    missing_list.append(sid)
-            print("\n".join(missing_list))
-    
-        if no_record_numbers:
-            print(f"\n无记录文件（提取出的学号不在名单中，共{len(no_record_numbers)}个）：")
-            print(sorted(list(no_record_numbers)))
-        
-        if check_mixed_ids and different_student_files:
-            print(f"\n警告: 同一个子文件夹中混杂了多个不同学号的文件！")
-            for f in different_student_files:
-                print(f"  - {f}")
-            
-        if check_duplicate_ids:
-            if same_student_files:
-                print(f"\n警告: 同一个子文件夹中存在多个提取为【同一学号】的文件！")
-                for f in same_student_files:
-                    print(f"  - {f}")
-        
-            if multiple_files_in_folder:
-                print(f"\n警告: 同一个子文件夹中存在多个目标文件！")
-                for f in multiple_files_in_folder:
-                    print(f"  - {f}")
-                
-        if not check_mixed_ids and not check_duplicate_ids:
-            print("\n注：学号混杂及重复学号检查未启用。")
-        print("==============================\n")
+                submissions[student_id].append(source)
+            records.append({
+                "学号": student_id,
+                "姓名": students.get(student_id, "") if student_id else "",
+                "压缩包": source.name,
+                "路径": str(source),
+                "ZIP检查": status,
+                "名单状态": "名单内" if student_id in students else ("未识别学号" if not student_id else "名单外"),
+                "重复提交": "是" if student_id and len(submissions[student_id]) > 1 else "待汇总",
+                "包内文件": members,
+            })
 
-        do_copy = (refresh_interval == 0) or (refresh_interval > 0 and incremental_copy)
-        if do_copy:
-            # ---------------- 5. 拷贝与重命名 ----------------
-            print("[4/4] 准备输出文件...")
-            output_folder = create_folder(source_dir_str, output_dir_name, incremental_copy)
-            
-            copy_count = 0
-            skip_count = 0
-            for files in subfolder_files.values():
-                for file in files:
-                    student_id = extract_numbers(file.name, pattern)
-                    if not student_id or student_id not in expected_student_ids:
-                        continue
-                    new_file_name = extract_numbers_after(file.name, student_id_prefix)
-                    destination_file_path = output_folder / new_file_name
+        for record in records:
+            sid = record["学号"]
+            record["重复提交"] = "是" if sid and len(submissions[sid]) > 1 else "否"
+        submitted = set(submissions) & set(students)
+        missing = sorted(set(students) - submitted)
+
+        copy_count = 0
+        skip_count = 0
+        removed_count = 0
+        prepare_output_dir(output_dir, effective_incremental)
+
+        # 同一文件夹下存在多个同一学号文件时，仅保留修改时间最新的一个
+        latest_per_folder_sid = {}
+        for record in records:
+            student_id = record["学号"]
+            if not student_id or student_id not in students:
+                continue
+            source = Path(record["路径"])
+            try:
+                mtime_ns = source.stat().st_mtime_ns
+            except OSError:
+                continue
+            key = (source.parent, student_id)
+            prev = latest_per_folder_sid.get(key)
+            if prev is None or (mtime_ns, source.name) > (prev[0], prev[1].name):
+                latest_per_folder_sid[key] = (mtime_ns, source)
+
+        # 若不同文件夹映射出相同的目标文件名，同样保留最新时间戳的文件
+        selected_by_dest = {}
+        for (_, student_id), (mtime_ns, source) in latest_per_folder_sid.items():
+            new_file_name = extract_numbers_after(source.name, prefix)
+            dest_key = new_file_name.casefold()
+            prev = selected_by_dest.get(dest_key)
+            if prev is None or (mtime_ns, source.name) > (prev[0], prev[2].name):
+                selected_by_dest[dest_key] = (mtime_ns, student_id, source, new_file_name)
+
+        keep_names_by_sid = defaultdict(set)
+        for _, student_id, _, new_file_name in selected_by_dest.values():
+            keep_names_by_sid[student_id].add(new_file_name.casefold())
+
+        # 差量拷贝时，清理 output 中同一学号的旧文件（保留最新时间戳对应的目标文件）
+        if effective_incremental:
+            for existing in output_dir.iterdir():
+                if not existing.is_file() or existing.suffix.lower() not in extensions:
+                    continue
+                match = id_pattern.search(existing.name)
+                if not match:
+                    continue
+                existing_sid = match.group(0)
+                if existing_sid in keep_names_by_sid and existing.name.casefold() not in keep_names_by_sid[existing_sid]:
                     try:
-                        if incremental_copy and destination_file_path.exists():
-                            src_stat = file.stat()
-                            dst_stat = destination_file_path.stat()
-                            # 如果源文件修改时间不大于目标且大小相同，则判定为未修改，跳过拷贝
-                            if src_stat.st_mtime <= dst_stat.st_mtime and src_stat.st_size == dst_stat.st_size:
-                                skip_count += 1
-                                continue
-        
-                        import shutil
-                        shutil.copy2(file, destination_file_path)
-                        copy_count += 1
-                    except Exception as e:
-                        print(f"文件拷贝失败: {file} -> {destination_file_path}. 原因: {e}")
-                    
-            if incremental_copy:
-                print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件。输出目录: \n{output_folder}")
-            else:
-                print(f"文件处理完成！成功提取并全量拷贝 {copy_count} 个文件。输出目录: \n{output_folder}")
-        
-            # ---------------- 6. Word 转 PDF (可选) ----------------
-            if enable_pdf_conversion:
-                try:
-                    from docx2pdf import convert
-                except ImportError:
-                    print("\n错误: 无法执行 PDF 转换，因为未安装 docx2pdf 库。请在命令行运行 `pip install docx2pdf` 后重试。")
-                else:
-                    print("\n[5/5] 准备进行 PDF 转换...")
-                    pdf_folder = create_folder(source_dir_str, pdf_dir_name, incremental_copy)
-                    pdf_count = 0
-                    pdf_skip_count = 0
-                    
-                    # 遍历已收集到 output_folder 中的 .docx 文件进行转换
-                    for docx_file in output_folder.glob("*.docx"):
-                        pdf_file = pdf_folder / (docx_file.stem + ".pdf")
-                        try:
-                            if incremental_copy and pdf_file.exists():
-                                # 如果 PDF 存在且比 docx 文件更新或修改时间相同，则跳过转换
-                                if docx_file.stat().st_mtime <= pdf_file.stat().st_mtime:
-                                    pdf_skip_count += 1
-                                    continue
-            
-                            # convert 函数通常接受字符串路径
-                            convert(str(docx_file), str(pdf_file))
-                            pdf_count += 1
-                        except Exception as e:
-                            print(f"PDF转换失败: {docx_file.name} -> {e}")
-                            
-                    if incremental_copy:
-                        print(f"PDF 转换完成！本次新转换 {pdf_count} 个文件，跳过 {pdf_skip_count} 个已转换文件。输出目录: \n{pdf_folder}")
-                    else:
-                        print(f"PDF 转换完成！成功转换 {pdf_count} 个文件。输出目录: \n{pdf_folder}")
-        else:
-            print("\n[注] 监控模式下未开启差量拷贝 (incremental_copy=False)，已自动跳过文件拷贝与PDF转换，以免频繁全量拷贝造成卡顿。")
-            print("如需在监控时实时同步文件，请在 config.ini 中将 incremental_copy 设为 True。")
+                        existing.unlink()
+                        removed_count += 1
+                    except Exception as exc:
+                        print(f"删除旧输出文件失败: {existing}. 原因: {exc}")
 
-        if refresh_interval > 0:
-            if not missing_numbers:
-                print("\n所有学生已提交，自动退出监控模式！")
-                break
-            time.sleep(refresh_interval)
+        for _, _, source, new_file_name in selected_by_dest.values():
+            destination = output_dir / new_file_name
+            try:
+                if effective_incremental and destination.exists():
+                    source_stat = source.stat()
+                    destination_stat = destination.stat()
+                    if source_stat.st_mtime <= destination_stat.st_mtime and source_stat.st_size == destination_stat.st_size:
+                        skip_count += 1
+                        continue
+                shutil.copy2(source, destination)
+                copy_count += 1
+            except Exception as exc:
+                print(f"文件拷贝失败: {source} -> {destination}. 原因: {exc}")
+
+        report_path = output_dir / "提交检查报告.csv"
+        with report_path.open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["学号", "姓名", "压缩包", "路径", "ZIP检查", "名单状态", "重复提交", "包内文件"])
+            writer.writeheader()
+            writer.writerows(records)
+
+        print(f"\n扫描时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"名单人数: {len(students)}，已提交: {len(submitted)}，未提交: {len(missing)}，ZIP 数: {len(records)}")
+        if effective_incremental:
+            removed_tip = f"，清理旧文件 {removed_count} 个" if removed_count else ""
+            print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件{removed_tip}。输出目录: {output_dir}")
         else:
+            print(f"文件处理完成！成功提取并全量拷贝 {copy_count} 个文件。输出目录: {output_dir}")
+        print(f"检查报告: {report_path}")
+        for record in records:
+            if record["ZIP检查"] != "合格" or record["名单状态"] != "名单内" or record["重复提交"] == "是":
+                print(f"[异常] {record['学号'] or '无学号'} {record['压缩包']} | {record['ZIP检查']} | {record['名单状态']} | 重复提交={record['重复提交']}")
+        if missing:
+            print("未提交:")
+            for sid in missing:
+                print(f"  {sid} {students[sid]}")
+        if refresh_interval <= 0 or not missing:
             break
+        print(f"\n{refresh_interval} 秒后刷新，按 Ctrl+C 退出。")
+        time.sleep(refresh_interval)
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n已停止监控。")
+    except Exception as exc:
+        print(f"运行失败: {exc}")
+        raise SystemExit(1)
