@@ -216,19 +216,32 @@ def load_roster(path, prefix):
             continue
 
         name = ""
+        name_used_col = -1
         if name_col is not None and name_col < len(cells):
             name = cells[name_col].strip()
+            name_used_col = name_col
         if not name:
             for idx in range(sid_col + 1, len(cells)):
                 if cells[idx]:
                     name = cells[idx].strip()
+                    name_used_col = idx
                     break
         if not name:
             remainder = cells[sid_col].replace(sid, "", 1).strip(" \t,，;；")
             if remainder:
                 name = re.split(r"[\s,，;；]+", remainder, maxsplit=1)[0].strip()
 
-        remark = cells[remark_col].strip() if (remark_col is not None and remark_col < len(cells)) else ""
+        if remark_col is not None and remark_col < len(cells):
+            remark = cells[remark_col].strip()
+        elif remark_col is None:
+            extra_cells = [
+                c.strip()
+                for idx, c in enumerate(cells)
+                if idx not in (sid_col, name_used_col) and c.strip()
+            ]
+            remark = " ".join(extra_cells)
+        else:
+            remark = ""
         if remark and any(kw in remark for kw in SKIP_REMARK_KEYWORDS):
             skipped.append((sid, name, remark))
             continue
