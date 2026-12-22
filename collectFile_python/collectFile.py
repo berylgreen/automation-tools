@@ -291,6 +291,417 @@ def normalize_extensions(raw_value):
     return tuple(result)
 
 
+def load_config(config_path):
+    config_path = Path(config_path)
+    if not config_path.is_file():
+        raise FileNotFoundError(f"找不到配置文件: {config_path}")
+    config = configparser.ConfigParser()
+    config.read(config_path, encoding="utf-8-sig")
+    return {
+        "source_dir": config.get("Task", "source_dir", fallback="").strip(),
+        "student_id_list_file": config.get("Task", "student_id_list_file", fallback="").strip(),
+        "output_dir_name": config.get("Task", "output_dir_name", fallback="output").strip() or "output",
+        "refresh_interval": max(0, config.getint("Task", "refresh_interval", fallback=0)),
+        "student_id_prefix": config.get("Rules", "student_id_prefix", fallback="").strip(),
+        "target_extensions": config.get("Rules", "target_extensions", fallback=".zip").strip(),
+        "required_extensions": config.get("Rules", "required_extensions", fallback="").strip(),
+    }
+
+
+def save_config(config_path, data):
+    config_path = Path(config_path)
+    section_fields = {
+        "Task": {
+            "source_dir": str(data.get("source_dir", "")).strip(),
+            "student_id_list_file": str(data.get("student_id_list_file", "")).strip(),
+            "output_dir_name": str(data.get("output_dir_name", "output")).strip() or "output",
+            "refresh_interval": str(max(0, int(data.get("refresh_interval", 0) or 0))),
+        },
+        "Rules": {
+            "student_id_prefix": str(data.get("student_id_prefix", "")).strip(),
+            "target_extensions": str(data.get("target_extensions", ".zip")).strip(),
+            "required_extensions": str(data.get("required_extensions", "")).strip(),
+        },
+    }
+    if not config_path.is_file():
+        lines = []
+        for sec, fields in section_fields.items():
+            lines.append(f"[{sec}]")
+            for key, val in fields.items():
+                lines.append(f"{key} = {val}")
+            lines.append("")
+        config_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        return load_config(config_path)
+
+    raw_lines = read_text(config_path).splitlines()
+    updated_lines = []
+    current_section = None
+    written_keys = defaultdict(set)
+
+    def flush_missing(section):
+        if section not in section_fields:
+            return
+        for key, val in section_fields[section].items():
+            if key not in written_keys[section]:
+                updated_lines.append(f"{key} = {val}")
+                written_keys[section].add(key)
+
+    for line in raw_lines:
+        stripped = line.strip()
+        sec_match = re.match(r"^\[([^\]]+)\]$", stripped)
+        if sec_match:
+            flush_missing(current_section)
+            current_section = sec_match.group(1).strip()
+            updated_lines.append(line)
+            continue
+        if current_section in section_fields and stripped and not stripped.startswith(("#", ";")) and "=" in line:
+            key = line.split("=", 1)[0].strip()
+            if key in section_fields[current_section]:
+                updated_lines.append(f"{key} = {section_fields[current_section][key]}")
+                written_keys[current_section].add(key)
+                continue
+        updated_lines.append(line)
+
+    flush_missing(current_section)
+    for sec, fields in section_fields.items():
+        if sec not in written_keys:
+            if updated_lines and updated_lines[-1].strip():
+                updated_lines.append("")
+            updated_lines.append(f"[{sec}]")
+            for key, val in fields.items():
+                updated_lines.append(f"{key} = {val}")
+
+    config_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    return load_config(config_path)
+
+
+def prepare_context(config_data, base_dir, source_override=None, roster_override=None, output_dir_override=None):
+    base_dir = Path(base_dir)
+    source_raw = source_override if source_override else config_data.get("source_dir", "")
+    roster_raw = roster_override if roster_override else config_data.get("student_id_list_file", "")
+    if not source_raw:
+        raise ValueError("收件目录 source_dir 不能为空")
+    if not roster_raw:
+        raise ValueError("学号名单 student_id_list_file 不能为空")
+
+    source_dir = Path(source_raw).expanduser() if source_override else resolve_path(source_raw, base_dir)
+    roster_path = Path(roster_raw).expanduser() if roster_override else resolve_path(roster_raw, base_dir)
+    output_name = config_data.get("output_dir_name") or "output"
+    prefix = config_data.get("student_id_prefix", "")
+    extensions = normalize_extensions(config_data.get("target_extensions", ".zip"))
+    if not extensions:
+        raise ValueError("config.ini 中的 [Rules] target_extensions 不能为空")
+    required = normalize_extensions(config_data.get("required_extensions", ".max/.fbx"))
+
+    if not source_dir.is_dir():
+        raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
+    source_dir = source_dir.resolve()
+    roster_path = roster_path.resolve()
+
+    students, skipped_students = load_roster(roster_path, prefix)
+    id_lengths = {len(student_id) - len(prefix) for student_id in students}
+    if len(id_lengths) != 1:
+        raise ValueError("名单中的学号长度不一致，无法安全识别提交文件名")
+    id_pattern = re.compile(rf"(?<!\d){re.escape(prefix)}\d{{{id_lengths.pop()}}}(?!\d)")
+
+    output_suffix = Path(output_name).name or "output"
+    output_dir = Path(output_dir_override).expanduser() if output_dir_override else source_dir.parent / f"{source_dir.name}_{output_suffix}"
+    output_dir = output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    return {
+        "source_dir": source_dir,
+        "roster_path": roster_path,
+        "output_dir": output_dir,
+        "prefix": prefix,
+        "extensions": extensions,
+        "required": required,
+        "students": students,
+        "skipped_students": skipped_students,
+        "id_pattern": id_pattern,
+    }
+
+
+def execute_scan(context):
+    source_dir = context["source_dir"]
+    output_dir = context["output_dir"]
+    prefix = context["prefix"]
+    extensions = context["extensions"]
+    required = context["required"]
+    students = context["students"]
+    skipped_students = context["skipped_students"]
+    id_pattern = context["id_pattern"]
+
+    records = []
+    zip_levels = {}
+    submissions = defaultdict(list)
+    latest_record_by_sid = {}
+    latest_record_by_folder_sid = {}
+    subfolder_roster_sids = defaultdict(set)
+    target_files = []
+    other_files = []
+
+    for path in sorted(source_dir.rglob("*")):
+        if not path.is_file() or output_dir == path or output_dir in path.parents:
+            continue
+        if path.name.startswith("~$"):
+            continue
+        if path.suffix.lower() in extensions:
+            target_files.append(path)
+        else:
+            other_files.append(path)
+
+    for source in dict.fromkeys(target_files):
+        match = id_pattern.search(source.name)
+        student_id = match.group(0) if match else ""
+        if source.suffix.lower() == ".zip":
+            zip_level, status, members = inspect_zip(source, required)
+        else:
+            zip_level, status, members = "OK", "无需检查", ""
+        try:
+            mtime_ns = source.stat().st_mtime_ns
+            submit_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime_ns / 1_000_000_000))
+        except OSError:
+            mtime_ns = -1
+            submit_time = ""
+        if student_id:
+            submissions[student_id].append(source)
+            if student_id in students and source.parent != source_dir:
+                subfolder_roster_sids[source.parent].add(student_id)
+        record = {
+            "学号": student_id,
+            "姓名": students.get(student_id, "") if student_id else "",
+            "文件名": source.name,
+            "文件修改时间": submit_time,
+            "路径": str(source),
+            "ZIP检查": status,
+            "名单状态": "名单内" if student_id in students else ("未识别学号" if not student_id else "名单外"),
+            "重复提交": "待汇总",
+            "是否最新": "是",
+            "单机多人": "否",
+            "异常判定": "正常",
+            "包内文件": members,
+            "_mtime_ns": mtime_ns,
+        }
+        records.append(record)
+        zip_levels[id(record)] = zip_level
+        if student_id:
+            sort_key = (mtime_ns, source.name)
+            prev = latest_record_by_sid.get(student_id)
+            if prev is None or sort_key > prev[0]:
+                latest_record_by_sid[student_id] = (sort_key, record)
+            folder_sid_key = (source.parent, student_id)
+            prev_folder = latest_record_by_folder_sid.get(folder_sid_key)
+            if prev_folder is None or sort_key > prev_folder[0]:
+                latest_record_by_folder_sid[folder_sid_key] = (sort_key, record)
+
+    multi_student_folders = {
+        folder: sorted(sids)
+        for folder, sids in subfolder_roster_sids.items()
+        if len(sids) > 1
+    }
+
+    for record in records:
+        sid = record["学号"]
+        folder = Path(record["路径"]).parent
+        record["重复提交"] = "是" if sid and len(submissions[sid]) > 1 else "否"
+        is_multi_student = sid in students and folder in multi_student_folders
+        if is_multi_student:
+            record["单机多人"] = f"是（{'、'.join(multi_student_folders[folder])}）"
+        zip_level = zip_levels[id(record)]
+        if sid:
+            is_latest = record is latest_record_by_sid[sid][1]
+            is_folder_latest = record is latest_record_by_folder_sid[(folder, sid)][1]
+            record["是否最新"] = "是" if is_latest else "否"
+            if is_multi_student and is_folder_latest:
+                record["异常判定"] = "ERROR"
+            elif not is_latest:
+                record["异常判定"] = "历史提交(已覆盖)"
+            elif zip_level == "ERROR":
+                record["异常判定"] = "ERROR"
+            elif zip_level == "WARN" or record["名单状态"] != "名单内":
+                record["异常判定"] = "WARN"
+            else:
+                record["异常判定"] = "正常"
+        else:
+            record["是否最新"] = "-"
+            record["异常判定"] = "ERROR" if zip_level == "ERROR" else "WARN"
+
+    normal_subfolders = {
+        Path(record["路径"]).parent
+        for record in records
+        if record["学号"] and record["异常判定"] == "正常" and Path(record["路径"]).parent != source_dir
+    }
+    for record in records:
+        if not record["学号"] and Path(record["路径"]).parent in normal_subfolders:
+            record["异常判定"] = "同目录有正常提交(已消除)"
+
+    submitted = set(submissions) & set(students)
+    missing = sorted(set(students) - submitted)
+
+    copy_count = 0
+    skip_count = 0
+    removed_count = 0
+    copy_errors = []
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 同一文件夹下存在多个同一学号文件时，仅保留修改时间最新的一个
+    latest_per_folder_sid = {}
+    for record in records:
+        student_id = record["学号"]
+        if not student_id or student_id not in students:
+            continue
+        source = Path(record["路径"])
+        try:
+            mtime_ns = source.stat().st_mtime_ns
+        except OSError:
+            continue
+        key = (source.parent, student_id)
+        prev = latest_per_folder_sid.get(key)
+        if prev is None or (mtime_ns, source.name) > (prev[0], prev[1].name):
+            latest_per_folder_sid[key] = (mtime_ns, source)
+
+    # 若不同文件夹映射出相同的目标文件名，同样保留最新时间戳的文件
+    selected_by_dest = {}
+    for (_, student_id), (mtime_ns, source) in latest_per_folder_sid.items():
+        new_file_name = extract_numbers_after(source.name, prefix)
+        dest_key = new_file_name.casefold()
+        prev = selected_by_dest.get(dest_key)
+        if prev is None or (mtime_ns, source.name) > (prev[0], prev[2].name):
+            selected_by_dest[dest_key] = (mtime_ns, student_id, source, new_file_name)
+
+    keep_names_by_sid = defaultdict(set)
+    for _, student_id, _, new_file_name in selected_by_dest.values():
+        keep_names_by_sid[student_id].add(new_file_name.casefold())
+
+    # 清理 output 中同一学号的旧文件（保留最新时间戳对应的目标文件）
+    for existing in output_dir.iterdir():
+        if not existing.is_file() or existing.suffix.lower() not in extensions:
+            continue
+        match = id_pattern.search(existing.name)
+        if not match:
+            continue
+        existing_sid = match.group(0)
+        if existing_sid in keep_names_by_sid and existing.name.casefold() not in keep_names_by_sid[existing_sid]:
+            try:
+                existing.unlink()
+                removed_count += 1
+            except Exception as exc:
+                copy_errors.append(f"删除旧输出文件失败: {existing}. 原因: {exc}")
+
+    for _, _, source, new_file_name in selected_by_dest.values():
+        destination = output_dir / new_file_name
+        try:
+            if destination.exists():
+                source_stat = source.stat()
+                destination_stat = destination.stat()
+                if source_stat.st_mtime <= destination_stat.st_mtime and source_stat.st_size == destination_stat.st_size:
+                    skip_count += 1
+                    continue
+            shutil.copy2(source, destination)
+            copy_count += 1
+        except Exception as exc:
+            copy_errors.append(f"文件拷贝失败: {source} -> {destination}. 原因: {exc}")
+
+    report_path = output_dir / "提交检查报告.csv"
+    with report_path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=["学号", "姓名", "文件名", "文件修改时间", "路径", "ZIP检查", "名单状态", "重复提交", "是否最新", "单机多人", "异常判定", "包内文件"],
+            extrasaction="ignore",
+        )
+        writer.writeheader()
+        writer.writerows(records)
+
+    error_records = [record for record in records if record["异常判定"] == "ERROR"]
+    warn_records = [record for record in records if record["异常判定"] == "WARN"]
+
+    alerts = []
+    for level, group in (("ERROR", error_records), ("WARN", warn_records)):
+        for record in group:
+            folder = Path(record["路径"]).parent
+            reasons = []
+            if record["ZIP检查"] not in ("合格", "无需检查"):
+                reasons.append(record["ZIP检查"])
+            if record["名单状态"] != "名单内":
+                reasons.append(record["名单状态"])
+            if record["单机多人"] != "否":
+                reasons.append(f"单机多人提交({folder.name}: {'、'.join(multi_student_folders[folder])})")
+            alerts.append({
+                "level": level,
+                "filename": record["文件名"],
+                "sid": record["学号"],
+                "name": record["姓名"],
+                "path": record["路径"],
+                "folder_name": folder.name,
+                "reasons": reasons,
+                "zip_status": record["ZIP检查"],
+                "roster_status": record["名单状态"],
+                "multi_student": record["单机多人"],
+                "members": record["包内文件"],
+            })
+
+    missing_students = []
+    if missing:
+        missing_set = set(missing)
+        suspect_by_sid = defaultdict(list)
+        for other in other_files:
+            rel_str = str(other.relative_to(source_dir))
+            match = id_pattern.search(rel_str)
+            if match:
+                matched_sid = match.group(0)
+                if matched_sid in missing_set:
+                    suspect_by_sid[matched_sid].append(other.name)
+                continue
+            for sid in missing:
+                name = students[sid]
+                if len(name) >= 2 and name in rel_str:
+                    suspect_by_sid[sid].append(other.name)
+        for sid in missing:
+            suspects = list(dict.fromkeys(suspect_by_sid.get(sid, ())))
+            missing_students.append({
+                "sid": sid,
+                "name": students[sid],
+                "suspects": suspects,
+            })
+
+    return {
+        "scan_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source_dir": str(source_dir),
+        "roster_path": str(context["roster_path"]),
+        "output_dir": str(output_dir),
+        "report_path": str(report_path),
+        "total_students": len(students),
+        "submitted_count": len(submitted),
+        "missing_count": len(missing),
+        "target_file_count": len(records),
+        "error_count": len(error_records),
+        "warn_count": len(warn_records),
+        "copy_count": copy_count,
+        "skip_count": skip_count,
+        "removed_count": removed_count,
+        "copy_errors": copy_errors,
+        "skipped_students": [
+            {"sid": sid, "name": name, "remark": remark}
+            for sid, name, remark in skipped_students
+        ],
+        "missing_students": missing_students,
+        "alerts": alerts,
+        "records": records,
+    }
+
+
+def run_scan(config_data, base_dir, source_override=None, roster_override=None, output_dir_override=None):
+    context = prepare_context(
+        config_data,
+        base_dir,
+        source_override=source_override,
+        roster_override=roster_override,
+        output_dir_override=output_dir_override,
+    )
+    return execute_scan(context)
+
+
 def main():
     parser = argparse.ArgumentParser(description="收集学生提交文件（支持任意扩展名，ZIP 自动检查包内文件）")
     parser.add_argument("--source", help="临时覆盖配置中的收件目录")
@@ -299,259 +710,55 @@ def main():
     args = parser.parse_args()
     base_dir = Path(__file__).resolve().parent
     config_path = base_dir / "config.ini"
-    if not config_path.is_file():
-        raise FileNotFoundError(f"找不到配置文件: {config_path}")
-
-    config = configparser.ConfigParser()
-    config.read(config_path, encoding="utf-8-sig")
-    source_dir = Path(args.source).expanduser() if args.source else resolve_path(config.get("Task", "source_dir"), base_dir)
-    roster_path = Path(args.roster).expanduser() if args.roster else resolve_path(config.get("Task", "student_id_list_file"), base_dir)
-    output_name = config.get("Task", "output_dir_name", fallback="output")
-    refresh_interval = config.getint("Task", "refresh_interval", fallback=0)
-    prefix = config.get("Rules", "student_id_prefix", fallback="")
-    extensions = normalize_extensions(config.get("Rules", "target_extensions", fallback=".zip"))
-    if not extensions:
-        raise ValueError("config.ini 中的 [Rules] target_extensions 不能为空")
-    required = normalize_extensions(config.get("Rules", "required_extensions", fallback=".max/.fbx"))
+    config_data = load_config(config_path)
+    refresh_interval = config_data["refresh_interval"]
     use_color = enable_ansi_colors()
-    if not source_dir.is_dir():
-        raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
-    source_dir = source_dir.resolve()
-    students, skipped_students = load_roster(roster_path, prefix)
+    context = prepare_context(
+        config_data,
+        base_dir,
+        source_override=args.source,
+        roster_override=args.roster,
+        output_dir_override=args.output_dir,
+    )
+    skipped_students = context["skipped_students"]
     if skipped_students:
         skipped_preview = "、".join(f"{sid} {name}({remark})" for sid, name, remark in skipped_students)
         print(f"按备注跳过 {len(skipped_students)} 人: {skipped_preview}")
-    id_lengths = {len(student_id) - len(prefix) for student_id in students}
-    if len(id_lengths) != 1:
-        raise ValueError("名单中的学号长度不一致，无法安全识别提交文件名")
-    id_pattern = re.compile(rf"(?<!\d){re.escape(prefix)}\d{{{id_lengths.pop()}}}(?!\d)")
-    output_suffix = Path(output_name).name or "output"
-    output_dir = Path(args.output_dir).expanduser() if args.output_dir else source_dir.parent / f"{source_dir.name}_{output_suffix}"
-    output_dir = output_dir.resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     while True:
-        records = []
-        zip_levels = {}
-        submissions = defaultdict(list)
-        latest_record_by_sid = {}
-        latest_record_by_folder_sid = {}
-        subfolder_roster_sids = defaultdict(set)
-        target_files = []
-        other_files = []
-        for path in sorted(source_dir.rglob("*")):
-            if not path.is_file() or output_dir == path or output_dir in path.parents:
-                continue
-            if path.name.startswith("~$"):
-                continue
-            if path.suffix.lower() in extensions:
-                target_files.append(path)
+        result = execute_scan(context)
+        for err in result["copy_errors"]:
+            print(err)
+        print(f"\n扫描时间: {result['scan_time']}")
+        print(
+            f"名单人数: {result['total_students']}，已提交: {result['submitted_count']}，"
+            f"未提交: {result['missing_count']}，目标文件数: {result['target_file_count']}，"
+            f"ERROR: {result['error_count']}，WARN: {result['warn_count']}"
+        )
+        removed_tip = f"，清理旧文件 {result['removed_count']} 个" if result["removed_count"] else ""
+        print(
+            f"文件处理完成！本次新提取/更新 {result['copy_count']} 个文件，"
+            f"跳过 {result['skip_count']} 个未更改文件{removed_tip}。输出目录: {result['output_dir']}"
+        )
+        print(f"检查报告: {result['report_path']}")
+        for alert in result["alerts"]:
+            line = f"[{alert['level']}] {alert['filename']} | {' | '.join(alert['reasons'])}"
+            if alert["level"] == "ERROR" and use_color:
+                print(f"{ANSI_RED}{line}{ANSI_RESET}")
             else:
-                other_files.append(path)
-        for source in dict.fromkeys(target_files):
-            match = id_pattern.search(source.name)
-            student_id = match.group(0) if match else ""
-            if source.suffix.lower() == ".zip":
-                zip_level, status, members = inspect_zip(source, required)
-            else:
-                zip_level, status, members = "OK", "无需检查", ""
-            try:
-                mtime_ns = source.stat().st_mtime_ns
-            except OSError:
-                mtime_ns = -1
-            if student_id:
-                submissions[student_id].append(source)
-                if student_id in students and source.parent != source_dir:
-                    subfolder_roster_sids[source.parent].add(student_id)
-            record = {
-                "学号": student_id,
-                "姓名": students.get(student_id, "") if student_id else "",
-                "文件名": source.name,
-                "路径": str(source),
-                "ZIP检查": status,
-                "名单状态": "名单内" if student_id in students else ("未识别学号" if not student_id else "名单外"),
-                "重复提交": "待汇总",
-                "是否最新": "是",
-                "单机多人": "否",
-                "异常判定": "正常",
-                "包内文件": members,
-            }
-            records.append(record)
-            zip_levels[id(record)] = zip_level
-            if student_id:
-                sort_key = (mtime_ns, source.name)
-                prev = latest_record_by_sid.get(student_id)
-                if prev is None or sort_key > prev[0]:
-                    latest_record_by_sid[student_id] = (sort_key, record)
-                folder_sid_key = (source.parent, student_id)
-                prev_folder = latest_record_by_folder_sid.get(folder_sid_key)
-                if prev_folder is None or sort_key > prev_folder[0]:
-                    latest_record_by_folder_sid[folder_sid_key] = (sort_key, record)
-
-        multi_student_folders = {
-            folder: sorted(sids)
-            for folder, sids in subfolder_roster_sids.items()
-            if len(sids) > 1
-        }
-
-        for record in records:
-            sid = record["学号"]
-            folder = Path(record["路径"]).parent
-            record["重复提交"] = "是" if sid and len(submissions[sid]) > 1 else "否"
-            is_multi_student = sid in students and folder in multi_student_folders
-            if is_multi_student:
-                record["单机多人"] = f"是（{'、'.join(multi_student_folders[folder])}）"
-            zip_level = zip_levels[id(record)]
-            if sid:
-                is_latest = record is latest_record_by_sid[sid][1]
-                is_folder_latest = record is latest_record_by_folder_sid[(folder, sid)][1]
-                record["是否最新"] = "是" if is_latest else "否"
-                if is_multi_student and is_folder_latest:
-                    record["异常判定"] = "ERROR"
-                elif not is_latest:
-                    record["异常判定"] = "历史提交(已覆盖)"
-                elif zip_level == "ERROR":
-                    record["异常判定"] = "ERROR"
-                elif zip_level == "WARN" or record["名单状态"] != "名单内":
-                    record["异常判定"] = "WARN"
-                else:
-                    record["异常判定"] = "正常"
-            else:
-                record["是否最新"] = "-"
-                record["异常判定"] = "ERROR" if zip_level == "ERROR" else "WARN"
-
-        normal_subfolders = {
-            Path(record["路径"]).parent
-            for record in records
-            if record["学号"] and record["异常判定"] == "正常" and Path(record["路径"]).parent != source_dir
-        }
-        for record in records:
-            if not record["学号"] and Path(record["路径"]).parent in normal_subfolders:
-                record["异常判定"] = "同目录有正常提交(已消除)"
-        submitted = set(submissions) & set(students)
-        missing = sorted(set(students) - submitted)
-
-        copy_count = 0
-        skip_count = 0
-        removed_count = 0
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        # 同一文件夹下存在多个同一学号文件时，仅保留修改时间最新的一个
-        latest_per_folder_sid = {}
-        for record in records:
-            student_id = record["学号"]
-            if not student_id or student_id not in students:
-                continue
-            source = Path(record["路径"])
-            try:
-                mtime_ns = source.stat().st_mtime_ns
-            except OSError:
-                continue
-            key = (source.parent, student_id)
-            prev = latest_per_folder_sid.get(key)
-            if prev is None or (mtime_ns, source.name) > (prev[0], prev[1].name):
-                latest_per_folder_sid[key] = (mtime_ns, source)
-
-        # 若不同文件夹映射出相同的目标文件名，同样保留最新时间戳的文件
-        selected_by_dest = {}
-        for (_, student_id), (mtime_ns, source) in latest_per_folder_sid.items():
-            new_file_name = extract_numbers_after(source.name, prefix)
-            dest_key = new_file_name.casefold()
-            prev = selected_by_dest.get(dest_key)
-            if prev is None or (mtime_ns, source.name) > (prev[0], prev[2].name):
-                selected_by_dest[dest_key] = (mtime_ns, student_id, source, new_file_name)
-
-        keep_names_by_sid = defaultdict(set)
-        for _, student_id, _, new_file_name in selected_by_dest.values():
-            keep_names_by_sid[student_id].add(new_file_name.casefold())
-
-        # 清理 output 中同一学号的旧文件（保留最新时间戳对应的目标文件）
-        for existing in output_dir.iterdir():
-            if not existing.is_file() or existing.suffix.lower() not in extensions:
-                continue
-            match = id_pattern.search(existing.name)
-            if not match:
-                continue
-            existing_sid = match.group(0)
-            if existing_sid in keep_names_by_sid and existing.name.casefold() not in keep_names_by_sid[existing_sid]:
-                try:
-                    existing.unlink()
-                    removed_count += 1
-                except Exception as exc:
-                    print(f"删除旧输出文件失败: {existing}. 原因: {exc}")
-
-        for _, _, source, new_file_name in selected_by_dest.values():
-            destination = output_dir / new_file_name
-            try:
-                if destination.exists():
-                    source_stat = source.stat()
-                    destination_stat = destination.stat()
-                    if source_stat.st_mtime <= destination_stat.st_mtime and source_stat.st_size == destination_stat.st_size:
-                        skip_count += 1
-                        continue
-                shutil.copy2(source, destination)
-                copy_count += 1
-            except Exception as exc:
-                print(f"文件拷贝失败: {source} -> {destination}. 原因: {exc}")
-
-        report_path = output_dir / "提交检查报告.csv"
-        with report_path.open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(
-                handle,
-                fieldnames=["学号", "姓名", "文件名", "路径", "ZIP检查", "名单状态", "重复提交", "是否最新", "单机多人", "异常判定", "包内文件"],
-            )
-            writer.writeheader()
-            writer.writerows(records)
-
-        error_records = [record for record in records if record["异常判定"] == "ERROR"]
-        warn_records = [record for record in records if record["异常判定"] == "WARN"]
-        print(f"\n扫描时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"名单人数: {len(students)}，已提交: {len(submitted)}，未提交: {len(missing)}，目标文件数: {len(records)}，ERROR: {len(error_records)}，WARN: {len(warn_records)}")
-        removed_tip = f"，清理旧文件 {removed_count} 个" if removed_count else ""
-        print(f"文件处理完成！本次新提取/更新 {copy_count} 个文件，跳过 {skip_count} 个未更改文件{removed_tip}。输出目录: {output_dir}")
-        print(f"检查报告: {report_path}")
-        for level, group in (("ERROR", error_records), ("WARN", warn_records)):
-            for record in group:
-                folder = Path(record["路径"]).parent
-                reasons = []
-                if record["ZIP检查"] not in ("合格", "无需检查"):
-                    reasons.append(record["ZIP检查"])
-                if record["名单状态"] != "名单内":
-                    reasons.append(record["名单状态"])
-                if record["单机多人"] != "否":
-                    reasons.append(f"单机多人提交({folder.name}: {'、'.join(multi_student_folders[folder])})")
-                line = f"[{level}] {record['文件名']} | {' | '.join(reasons)}"
-                if level == "ERROR" and use_color:
-                    print(f"{ANSI_RED}{line}{ANSI_RESET}")
-                else:
-                    print(line)
-        if missing:
-            missing_set = set(missing)
-            suspect_by_sid = defaultdict(list)
-            for other in other_files:
-                rel_str = str(other.relative_to(source_dir))
-                match = id_pattern.search(rel_str)
-                if match:
-                    matched_sid = match.group(0)
-                    if matched_sid in missing_set:
-                        suspect_by_sid[matched_sid].append(other.name)
-                    continue
-                for sid in missing:
-                    name = students[sid]
-                    if len(name) >= 2 and name in rel_str:
-                        suspect_by_sid[sid].append(other.name)
-
+                print(line)
+        if result["missing_students"]:
             print(f"{ANSI_RED}未提交:{ANSI_RESET}" if use_color else "未提交:")
-            for sid in missing:
-                missing_line = f"  {sid} {students[sid]}"
-                suspects = list(dict.fromkeys(suspect_by_sid.get(sid, ())))
+            for item in result["missing_students"]:
+                missing_line = f"  {item['sid']} {item['name']}"
+                suspects = item["suspects"]
                 if suspects:
                     preview = "、".join(suspects[:3])
                     if len(suspects) > 3:
                         preview += f" 等 {len(suspects)} 个非目标格式文件"
                     missing_line += f" | 疑似错格式: {preview}"
                 print(f"{ANSI_RED}{missing_line}{ANSI_RESET}" if use_color else missing_line)
-        if refresh_interval <= 0 or not missing:
+        if refresh_interval <= 0 or result["missing_count"] == 0:
             break
         print(f"\n{refresh_interval} 秒后刷新，按 Ctrl+C 退出。")
         time.sleep(refresh_interval)

@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>答卷收集与核验控制台 · CollectFile</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶栏控制条 -->
+    <header class="topbar">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">CF</div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>答卷收集与核验控制台</h1>
+            <span id="monitorBadge" class="status-pill is-idle">
+              <span class="pulse-dot"></span>
+              <span id="monitorBadgeText">待机</span>
+            </span>
+          </div>
+          <p class="brand-subtitle">
+            <span id="lastScanTime">尚未执行扫描</span>
+            <span class="sep">·</span>
+            <span id="scanCounter">累计扫描 0 次</span>
+            <span id="countdownWrap" class="countdown-wrap hidden">
+              <span class="sep">·</span>
+              <span>下次刷新 <strong id="countdownText">--</strong>s</span>
+            </span>
+          </p>
+        </div>
+      </div>
+
+      <div class="action-cluster">
+        <button id="btnToggleConfig" class="btn btn-ghost" type="button" aria-expanded="false">
+          <span class="btn-icon">⚙</span>
+          <span>任务配置</span>
+        </button>
+        <button id="btnOpenOutput" class="btn btn-ghost" type="button" title="在资源管理器中打开输出目录">
+          <span class="btn-icon">↗</span>
+          <span>打开输出目录</span>
+        </button>
+        <button id="btnDownloadReport" class="btn btn-ghost" type="button" title="下载提交检查报告.csv">
+          <span class="btn-icon">↓</span>
+          <span>导出 CSV</span>
+        </button>
+        <button id="btnMonitor" class="btn btn-outline" type="button">
+          <span class="btn-icon">◎</span>
+          <span id="btnMonitorText">启动定时监控</span>
+        </button>
+        <button id="btnScanNow" class="btn btn-primary" type="button">
+          <span class="btn-icon">▶</span>
+          <span id="btnScanText">立即扫描</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 当前配置摘要条 -->
+    <section class="config-strip" aria-label="当前任务摘要">
+      <div class="strip-item strip-path">
+        <span class="strip-label">收件目录</span>
+        <code id="summarySource" class="strip-value">-</code>
+      </div>
+      <div class="strip-item">
+        <span class="strip-label">名单文件</span>
+        <code id="summaryRoster" class="strip-value">-</code>
+      </div>
+      <div class="strip-item">
+        <span class="strip-label">学号前缀</span>
+        <code id="summaryPrefix" class="strip-value">-</code>
+      </div>
+      <div class="strip-item">
+        <span class="strip-label">目标 / 必含</span>
+        <code id="summaryRules" class="strip-value">-</code>
+      </div>
+      <div class="strip-item">
+        <span class="strip-label">自动刷新</span>
+        <code id="summaryInterval" class="strip-value">-</code>
+      </div>
+    </section>
+
+    <!-- 可折叠配置编辑面板 -->
+    <section id="configDrawer" class="config-drawer hidden" aria-label="配置编辑器">
+      <form id="configForm" class="config-form">
+        <div class="config-grid">
+          <div class="field field-wide">
+            <label for="cfgSourceDir">收件目录 (source_dir)</label>
+            <div class="input-with-btn">
+              <input id="cfgSourceDir" name="source_dir" type="text" placeholder="待收集的学生答卷根目录" required />
+              <button id="btnPickSource" class="btn btn-ghost btn-sm" type="button">浏览目录</button>
+            </div>
+          </div>
+
+          <div class="field field-wide">
+            <label for="cfgRosterFile">学生名单文件 (student_id_list_file)</label>
+            <div class="input-with-btn">
+              <input id="cfgRosterFile" name="student_id_list_file" type="text" placeholder="支持 .xlsx / .csv / .tsv / .txt" required />
+              <button id="btnPickRoster" class="btn btn-ghost btn-sm" type="button">选择文件</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="cfgOutputName">输出目录后缀 (output_dir_name)</label>
+            <input id="cfgOutputName" name="output_dir_name" type="text" placeholder="output" />
+          </div>
+
+          <div class="field">
+            <label for="cfgPrefix">学号前缀 (student_id_prefix)</label>
+            <input id="cfgPrefix" name="student_id_prefix" type="text" placeholder="例如 124" />
+          </div>
+
+          <div class="field">
+            <label for="cfgTargetExt">目标扩展名 (target_extensions)</label>
+            <input id="cfgTargetExt" name="target_extensions" type="text" placeholder=".zip 或 .docx/.pdf" required />
+          </div>
+
+          <div class="field">
+            <label for="cfgRequiredExt">ZIP 必含扩展名 (required_extensions)</label>
+            <input id="cfgRequiredExt" name="required_extensions" type="text" placeholder=".max/.fbx（留空仅校验完整性）" />
+          </div>
+
+          <div class="field">
+            <label for="cfgInterval">自动刷新间隔 / 秒 (refresh_interval)</label>
+            <input id="cfgInterval" name="refresh_interval" type="number" min="0" step="1" placeholder="0 表示单次扫描" />
+          </div>
+        </div>
+
+        <div class="config-footer">
+          <p class="config-hint">修改后将保留原有注释写回 <code>config.ini</code>，支持相对路径或绝对路径。</p>
+          <div class="config-actions">
+            <button id="btnResetConfig" class="btn btn-ghost btn-sm" type="button">还原</button>
+            <button id="btnSaveConfig" class="btn btn-outline btn-sm" type="submit">保存配置</button>
+            <button id="btnSaveAndScan" class="btn btn-primary btn-sm" type="button">保存并扫描</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- 错误 / 提示横幅 -->
+    <div id="errorBanner" class="banner banner-error hidden" role="alert">
+      <strong>执行异常：</strong>
+      <span id="errorBannerText"></span>
+    </div>
+    <div id="noticeBanner" class="banner banner-info hidden" role="status">
+      <span id="noticeBannerText"></span>
+      <button id="btnCloseNotice" class="banner-close" type="button" aria-label="关闭">×</button>
+    </div>
+
+    <!-- KPI 概览带 -->
+    <section class="kpi-grid" aria-label="核心统计指标">
+      <article class="kpi-card kpi-progress">
+        <div class="kpi-head">
+          <span class="kpi-label">提交完成率</span>
+          <span id="kpiPercent" class="kpi-percent">0%</span>
+        </div>
+        <div class="kpi-main-row">
+          <span id="kpiSubmitted" class="kpi-number">0</span>
+          <span class="kpi-denom">/ <span id="kpiTotal">0</span> 人</span>
+        </div>
+        <div class="progress-track" aria-hidden="true">
+          <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="kpi-meta">
+          <span>目标文件 <strong id="kpiFiles">0</strong> 个</span>
+          <span id="kpiSkippedWrap" class="skipped-chip hidden">
+            按备注跳过 <strong id="kpiSkippedCount">0</strong> 人
+          </span>
+        </div>
+      </article>
+
+      <article class="kpi-card kpi-missing is-clickable" id="cardMissing" title="点击查看未提交人员列表">
+        <div class="kpi-head">
+          <span class="kpi-label">未提交人数</span>
+          <span class="kpi-tag tag-danger">需跟进</span>
+        </div>
+        <div id="kpiMissing" class="kpi-number">0</div>
+        <p id="kpiMissingSub" class="kpi-sub">等待扫描</p>
+      </article>
+
+      <article class="kpi-card kpi-error is-clickable" id="cardError" title="点击筛选 ERROR 异常">
+        <div class="kpi-head">
+          <span class="kpi-label">ERROR 严重异常</span>
+          <span class="kpi-tag tag-danger">阻断</span>
+        </div>
+        <div id="kpiError" class="kpi-number">0</div>
+        <p class="kpi-sub">单机多人 / ZIP 损坏或全缺</p>
+      </article>
+
+      <article class="kpi-card kpi-warn is-clickable" id="cardWarn" title="点击筛选 WARN 警告">
+        <div class="kpi-head">
+          <span class="kpi-label">WARN 警告项</span>
+          <span class="kpi-tag tag-warn">复核</span>
+        </div>
+        <div id="kpiWarn" class="kpi-number">0</div>
+        <p class="kpi-sub">部分缺失 / 名单外 / 未识别</p>
+      </article>
+
+      <article class="kpi-card kpi-sync">
+        <div class="kpi-head">
+          <span class="kpi-label">差量同步</span>
+          <span class="kpi-tag tag-neutral">最近一次</span>
+        </div>
+        <div class="sync-stats">
+          <div><span class="sync-num" id="kpiCopy">0</span><span class="sync-lbl">提取/更新</span></div>
+          <div><span class="sync-num" id="kpiSkip">0</span><span class="sync-lbl">跳过未变</span></div>
+          <div><span class="sync-num" id="kpiRemoved">0</span><span class="sync-lbl">清理旧档</span></div>
+        </div>
+        <p id="kpiOutputPath" class="kpi-sub truncate" title="">输出目录待定</p>
+      </article>
+    </section>
+
+    <!-- 按备注跳过名单折叠条 -->
+    <details id="skippedDetails" class="skipped-bar hidden">
+      <summary>
+        <span>按备注自动跳过人员（免修 / 缓考 / 休学 / 退课等）：<strong id="skippedSummaryCount">0</strong> 人</span>
+      </summary>
+      <div id="skippedList" class="skipped-list"></div>
+    </details>
+
+    <!-- 主工作区导航 -->
+    <section class="workspace">
+      <div class="workspace-toolbar">
+        <div class="tab-group" role="tablist">
+          <button id="tabOverview" class="tab-btn is-active" role="tab" aria-selected="true" data-tab="overview">
+            异常与缺交总览
+            <span id="badgeOverviewCount" class="tab-badge">0</span>
+          </button>
+          <button id="tabMissing" class="tab-btn" role="tab" aria-selected="false" data-tab="missing">
+            未提交人员列表
+            <span id="badgeMissingCount" class="tab-badge tab-badge-danger">0</span>
+          </button>
+          <button id="tabRecords" class="tab-btn" role="tab" aria-selected="false" data-tab="records">
+            全量提交明细
+            <span id="badgeRecordsCount" class="tab-badge">0</span>
+          </button>
+        </div>
+
+        <div class="toolbar-right">
+          <div id="recordFilters" class="filter-pills hidden">
+            <button class="filter-pill is-active" data-filter="ALL" type="button">全部</button>
+            <button class="filter-pill" data-filter="MISSING" type="button">未提交</button>
+            <button class="filter-pill" data-filter="ERROR" type="button">ERROR</button>
+            <button class="filter-pill" data-filter="WARN" type="button">WARN</button>
+            <button class="filter-pill" data-filter="正常" type="button">正常</button>
+            <button class="filter-pill" data-filter="OTHER" type="button">历史/已消除</button>
+          </div>
+          <div class="search-box">
+            <input id="searchInput" type="search" placeholder="检索学号、姓名或文件名..." />
+          </div>
+        </div>
+      </div>
+
+      <!-- 视图 1：异常与缺交总览 -->
+      <div id="panelOverview" class="overview-grid">
+        <section class="panel-box">
+          <header class="panel-header">
+            <div>
+              <h2>未提交名单</h2>
+              <p class="panel-desc">自动检索非目标格式文件以发现误传</p>
+            </div>
+            <div class="panel-header-actions">
+              <button id="btnCopyMissingQuick" class="btn btn-ghost btn-sm" type="button">复制名单</button>
+              <span id="missingPanelCount" class="count-pill is-danger">0</span>
+            </div>
+          </header>
+          <div id="missingContainer" class="panel-body">
+            <div class="empty-state">点击右上角「立即扫描」开始核验学生提交状态。</div>
+          </div>
+        </section>
+
+        <section class="panel-box">
+          <header class="panel-header">
+            <div>
+              <h2>异常告警队列</h2>
+              <p class="panel-desc">ERROR 优先置顶，点击条目查看 ZIP 包内文件与路径</p>
+            </div>
+            <span id="alertsPanelCount" class="count-pill is-warn">0</span>
+          </header>
+          <div id="alertsContainer" class="panel-body">
+            <div class="empty-state">暂无告警数据。</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 视图 2：未提交人员列表 -->
+      <div id="panelMissing" class="records-panel hidden">
+        <div class="panel-header">
+          <div>
+            <h2>未提交人员列表</h2>
+            <p id="missingTableDesc" class="panel-desc">共 0 人未提交目标格式文件</p>
+          </div>
+          <div class="panel-header-actions">
+            <button id="btnCopyMissingTable" class="btn btn-outline btn-sm" type="button">一键复制名单（学号+姓名）</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width: 64px">序号</th>
+                <th>学号</th>
+                <th>姓名</th>
+                <th>提交状态</th>
+                <th>疑似错格式文件</th>
+              </tr>
+            </thead>
+            <tbody id="missingTbody">
+              <tr>
+                <td colspan="5" class="table-empty">暂无扫描记录</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 视图 3：全量提交明细 -->
+      <div id="panelRecords" class="records-panel hidden">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="sortable-th" data-sort="judge">判定 <span id="thSortJudge" class="sort-arrow">↕</span></th>
+                <th class="sortable-th" data-sort="sid">学号 <span id="thSortSid" class="sort-arrow">↑</span></th>
+                <th>姓名</th>
+                <th>文件名</th>
+                <th class="sortable-th" data-sort="time">文件修改时间 <span id="thSortTime" class="sort-arrow">↕</span></th>
+                <th>ZIP 检查</th>
+                <th>名单</th>
+                <th>最新</th>
+                <th>重复</th>
+                <th>单机多人</th>
+              </tr>
+            </thead>
+            <tbody id="recordsTbody">
+              <tr>
+                <td colspan="10" class="table-empty">暂无扫描记录</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Toast 轻提示 -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
