@@ -2,11 +2,13 @@ import argparse
 import configparser
 import csv
 import ctypes
+from decimal import Decimal, InvalidOperation
 import os
 import re
 import shutil
 import sys
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -14,6 +16,7 @@ from pathlib import Path
 
 ANSI_RED = "\033[91m"
 ANSI_RESET = "\033[0m"
+SKIP_REMARK_KEYWORDS = ("免修", "缓考", "休学", "退学", "退课", "不考", "不交")
 
 
 def enable_ansi_colors():
@@ -47,41 +50,196 @@ def read_text(path):
     raise ValueError(f"名单文件编码无法识别，请另存为 UTF-8 或 GBK: {path}")
 
 
+def _col_ref_to_index(cell_ref):
+    col = 0
+    for ch in cell_ref:
+        if ch.isalpha():
+            col = col * 26 + (ord(ch.upper()) - ord("A") + 1)
+        else:
+            break
+    return col - 1 if col > 0 else -1
+
+
+def _format_xlsx_number(raw):
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return text
+    if dec == dec.to_integral_value():
+        return format(dec.to_integral_value(), "f")
+    return format(dec.normalize(), "f")
+
+
+def _resolve_first_sheet_path(archive):
+    names = set(archive.namelist())
+    if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+        try:
+            wb_root = ET.fromstring(archive.read("xl/workbook.xml"))
+            rels_root = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+            rel_map = {
+                rel.attrib.get("Id", ""): rel.attrib.get("Target", "")
+                for rel in rels_root
+                if rel.tag.endswith("Relationship")
+            }
+            for elem in wb_root.iter():
+                if elem.tag.endswith("sheet"):
+                    rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "r:id"), "")
+                    target = rel_map.get(rid, "").lstrip("/")
+                    if target:
+                        full = target if target.startswith("xl/") else f"xl/{target}"
+                        if full in names:
+                            return full
+                    break
+        except ET.ParseError:
+            pass
+    for candidate in sorted(names):
+        if candidate.startswith("xl/worksheets/sheet") and candidate.endswith(".xml"):
+            return candidate
+    raise ValueError("XLSX 文件中未找到可用的工作表")
+
+
+def read_xlsx_rows(path):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            shared_strings = []
+            if "xl/sharedStrings.xml" in archive.namelist():
+                ss_root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+                for si in ss_root:
+                    if si.tag.endswith("si"):
+                        parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                        shared_strings.append("".join(parts))
+
+            sheet_path = _resolve_first_sheet_path(archive)
+            sheet_root = ET.fromstring(archive.read(sheet_path))
+            rows = []
+            for row_idx, row_elem in enumerate(sheet_root.iter(), 1):
+                if not row_elem.tag.endswith("}row") and row_elem.tag != "row":
+                    continue
+                row_num = int(row_elem.attrib.get("r", row_idx))
+                cells = {}
+                next_col = 0
+                for cell in row_elem:
+                    if not cell.tag.endswith("}c") and cell.tag != "c":
+                        continue
+                    ref = cell.attrib.get("r", "")
+                    col_idx = _col_ref_to_index(ref) if ref else next_col
+                    if col_idx < 0:
+                        col_idx = next_col
+                    next_col = col_idx + 1
+                    cell_type = cell.attrib.get("t", "")
+                    value = ""
+                    if cell_type == "inlineStr":
+                        parts = [t.text or "" for t in cell.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                        value = "".join(parts)
+                    else:
+                        v_elem = next((c for c in cell if c.tag.endswith("}v") or c.tag == "v"), None)
+                        raw = v_elem.text if (v_elem is not None and v_elem.text is not None) else ""
+                        if cell_type == "s":
+                            try:
+                                value = shared_strings[int(raw)]
+                            except (ValueError, IndexError):
+                                value = raw
+                        elif cell_type in ("str", "b", "e"):
+                            value = raw
+                        else:
+                            value = _format_xlsx_number(raw)
+                    cells[col_idx] = value.strip()
+                if cells:
+                    max_col = max(cells)
+                    rows.append((row_num, [cells.get(i, "") for i in range(max_col + 1)]))
+            return rows
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError) as exc:
+        raise ValueError(f"无法读取 XLSX 名单文件: {path} ({exc})") from exc
+
+
+def read_table_rows(path):
+    suffix = path.suffix.lower()
+    if suffix == ".xlsx":
+        return read_xlsx_rows(path)
+    if suffix == ".xls":
+        raise ValueError(f"暂不支持旧版 .xls 格式，请在 Excel 中另存为 .xlsx 或 .csv/.txt: {path}")
+    text = read_text(path)
+    if suffix == ".csv":
+        rows = []
+        for line_num, row in enumerate(csv.reader(text.splitlines()), 1):
+            if row and row[0].lstrip().startswith("#"):
+                continue
+            rows.append((line_num, [cell.strip() for cell in row]))
+        return rows
+    rows = []
+    for line_num, raw_line in enumerate(text.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "\t" in raw_line:
+            cells = [cell.strip() for cell in raw_line.split("\t")]
+        else:
+            cells = [cell.strip() for cell in re.split(r"[,，;；\s]+", stripped) if cell.strip()]
+        rows.append((line_num, cells))
+    return rows
+
+
 def load_roster(path, prefix):
     if not path.is_file():
         raise FileNotFoundError(f"找不到学号名单文件: {path}")
     pattern = re.compile(rf"(?<!\d){re.escape(prefix)}\d+(?!\d)")
+    rows = read_table_rows(path)
+    name_col = None
+    remark_col = None
     students = {}
-    for line_number, line in enumerate(read_text(path).splitlines(), 1):
-        match = pattern.search(line)
-        if not match:
+    skipped = []
+
+    for row_num, cells in rows:
+        if not any(cells):
             continue
-        student_id = match.group(0)
-        name = line.replace(student_id, "", 1).strip(" \t,，;；")
-        if student_id in students:
-            raise ValueError(f"名单中学号重复: {student_id}（第 {line_number} 行）")
-        students[student_id] = name
+        if name_col is None and not any(pattern.search(c) for c in cells):
+            for idx, cell in enumerate(cells):
+                header = cell.replace(" ", "")
+                if header in ("姓名", "学生姓名", "名字"):
+                    name_col = idx
+                elif header in ("备注", "状态", "考核状态", "考试状态"):
+                    remark_col = idx
+            continue
+
+        sid = ""
+        sid_col = -1
+        for idx, cell in enumerate(cells):
+            match = pattern.search(cell)
+            if match:
+                sid = match.group(0)
+                sid_col = idx
+                break
+        if not sid:
+            continue
+
+        name = ""
+        if name_col is not None and name_col < len(cells):
+            name = cells[name_col].strip()
+        if not name:
+            for idx in range(sid_col + 1, len(cells)):
+                if cells[idx]:
+                    name = cells[idx].strip()
+                    break
+        if not name:
+            remainder = cells[sid_col].replace(sid, "", 1).strip(" \t,，;；")
+            if remainder:
+                name = re.split(r"[\s,，;；]+", remainder, maxsplit=1)[0].strip()
+
+        remark = cells[remark_col].strip() if (remark_col is not None and remark_col < len(cells)) else ""
+        if remark and any(kw in remark for kw in SKIP_REMARK_KEYWORDS):
+            skipped.append((sid, name, remark))
+            continue
+
+        if sid in students:
+            raise ValueError(f"名单中学号重复: {sid}（第 {row_num} 行）")
+        students[sid] = name
+
     if not students:
         raise ValueError(f"名单中没有找到以 {prefix} 开头的学号: {path}")
-    return students
-
-
-def load_optional_names(roster_path, students, prefix):
-    companion = roster_path.with_name(roster_path.stem.replace("_学号", "") + roster_path.suffix)
-    if companion == roster_path or not companion.is_file():
-        return
-    pattern = re.compile(rf"(?<!\d){re.escape(prefix)}\d+(?!\d)")
-    try:
-        lines = read_text(companion).splitlines()
-    except (OSError, ValueError):
-        return
-    for line in lines:
-        match = pattern.search(line)
-        if match and match.group(0) in students:
-            remainder = line[match.end():].strip(" \t,，;；")
-            name = remainder.split("\t", 1)[0].strip()
-            if name:
-                students[match.group(0)] = name
+    return students, skipped
 
 
 def extract_numbers_after(filename, start_string):
@@ -146,8 +304,10 @@ def main():
     if not source_dir.is_dir():
         raise NotADirectoryError(f"收件目录不存在或不是文件夹: {source_dir}")
     source_dir = source_dir.resolve()
-    students = load_roster(roster_path, prefix)
-    load_optional_names(roster_path, students, prefix)
+    students, skipped_students = load_roster(roster_path, prefix)
+    if skipped_students:
+        skipped_preview = "、".join(f"{sid} {name}({remark})" for sid, name, remark in skipped_students)
+        print(f"按备注跳过 {len(skipped_students)} 人: {skipped_preview}")
     id_lengths = {len(student_id) - len(prefix) for student_id in students}
     if len(id_lengths) != 1:
         raise ValueError("名单中的学号长度不一致，无法安全识别提交文件名")
