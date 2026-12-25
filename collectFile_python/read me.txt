@@ -1,4 +1,0 @@
-启动命令：
-命令行模式：python collectFile.py
-Web 控制台：python web_server.py
-config.ini 为配置文件
